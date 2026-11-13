@@ -2,9 +2,11 @@
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 
-FORMAT = 1
+# 2: an album may be made of disc folders, track.file is then "CD 1/01 x.flac".
+FORMAT = 2
 
 SCHEMA = """
 CREATE TABLE meta (
@@ -190,6 +192,25 @@ def open_db(path: Path | None) -> sqlite3.Connection:
             set_meta(con, "format", str(FORMAT))
             con.commit()
             return con
+    except sqlite3.DatabaseError as e:
+        raise DbError(f"{path}: not a threnody database ({e})") from e
+    check_format(con, path)
+    return con
+
+
+def open_readonly(path: Path) -> sqlite3.Connection:
+    """Open an existing inventory for queries; it is never created or changed."""
+    if not path.is_file():
+        raise DbError(
+            f"{path}: no such inventory, build it with: threnody --db {path} scan SOURCE"
+        )
+    con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    check_format(con, path)
+    return con
+
+
+def check_format(con: sqlite3.Connection, path: Path | None) -> None:
+    try:
         fmt = get_meta(con, "format")
     except sqlite3.DatabaseError as e:
         raise DbError(f"{path}: not a threnody database ({e})") from e
@@ -197,7 +218,6 @@ def open_db(path: Path | None) -> sqlite3.Connection:
         raise DbError(f"{path}: not a threnody database, choose another file")
     if int(fmt) > FORMAT:
         raise DbError(f"{path}: written by a newer threnody, upgrade this script")
-    return con
 
 
 def get_meta(con: sqlite3.Connection, key: str) -> str | None:
@@ -241,22 +261,41 @@ class Names:
         return self.ids[key]
 
 
-def known_files(con: sqlite3.Connection) -> dict[str, dict[str, tuple[int, int]]]:
-    """Return {album folder: {file: (size, mtime_ns)}} for every recorded track.
+@dataclass(frozen=True)
+class RecordedTrack:
+    """A track as the last scan left it."""
 
-    Tracks whose tags could not be read are left out, so the next scan reads them
-    again; a file fixed by renaming it on the server keeps its size and time.
-    """
-    result: dict[str, dict[str, tuple[int, int]]] = {}
+    id: int
+    album: str
+    # Relative to the album folder: "01 Intro.flac", or "CD 1/01 Intro.flac" for
+    # an album made of disc folders.
+    file: str
+    # -1 for a file whose tags could not be read: it matches no file, so every
+    # scan reads it again, also after a fix on the server that keeps size and time.
+    size: int
+    mtime_ns: int
+    album_tag: str | None
+    musicbrainz_album_id: str | None
+
+    @property
+    def path(self) -> str:
+        """The file relative to the library."""
+        return f"{self.album}/{self.file}"
+
+
+def recorded_tracks(con: sqlite3.Connection) -> list[RecordedTrack]:
     rows = con.execute(
-        "SELECT al.folder, t.file, t.size, t.mtime_ns FROM track t "
-        "JOIN album al ON al.id = t.album_id WHERE t.error IS NULL"
+        "SELECT t.id, al.folder, t.file, "
+        "CASE WHEN t.error IS NULL THEN t.size ELSE -1 END, "
+        "CASE WHEN t.error IS NULL THEN t.mtime_ns ELSE -1 END, "
+        "t.album_tag, t.musicbrainz_album_id "
+        "FROM track t JOIN album al ON al.id = t.album_id"
     )
-    for folder, file, size, mtime in rows:
-        result.setdefault(folder, {})[file] = (size, mtime)
-    for (folder,) in con.execute("SELECT folder FROM album"):
-        result.setdefault(folder, {})
-    return result
+    return [RecordedTrack(*row) for row in rows]
+
+
+def recorded_albums(con: sqlite3.Connection) -> list[str]:
+    return [folder for (folder,) in con.execute("SELECT folder FROM album")]
 
 
 def prune_unused(con: sqlite3.Connection) -> None:

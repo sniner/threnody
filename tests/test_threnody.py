@@ -7,8 +7,16 @@ import mutagen.mp4
 import pytest
 from mutagen._vorbis import VCommentDict
 
-from threnody.db import get_meta, open_db
-from threnody.library import find_albums, parse_folder
+from threnody.cli import main
+from threnody.db import get_meta, open_db, open_readonly
+from threnody.library import (
+    FolderTags,
+    find_audio_folders,
+    group_albums,
+    parse_folder,
+    parse_path,
+)
+from threnody.lookup import find
 from threnody.scan import Refusal, scan, verdict
 from threnody.tags import AudioFile, Stream, TagError, Tags, tags_of
 
@@ -76,11 +84,11 @@ def query(db: Path, sql: str) -> list[tuple]:
         con.close()
 
 
-def test_find_albums(library: Path) -> None:
-    found = find_albums(library, frozenset({Path("Incoming")}))
-    assert list(found.albums) == [DISC, ALBUM, VARIOUS]
-    assert found.albums[ALBUM] == ["01 Allegro.flac", "02 Andante.flac"]
-    assert list(find_albums(library).albums) == [
+def test_find_audio_folders(library: Path) -> None:
+    found = find_audio_folders(library, frozenset({Path("Incoming")}))
+    assert list(found.folders) == [DISC, ALBUM, VARIOUS]
+    assert found.folders[ALBUM] == ["01 Allegro.flac", "02 Andante.flac"]
+    assert list(find_audio_folders(library).folders) == [
         DISC,
         Path("Incoming/New Band - Demo"),
         ALBUM,
@@ -340,8 +348,8 @@ def test_unreadable_folder_keeps_its_albums(library: Path, tmp_path: Path) -> No
     locked = library / "Various"
     locked.chmod(0)
     try:
-        found = find_albums(library)
-        assert VARIOUS not in found.albums
+        found = find_audio_folders(library)
+        assert VARIOUS not in found.folders
         assert list(found.unreadable) == [Path("Various")]
         result = scan(None, db, read=fake_read)
     finally:
@@ -349,3 +357,352 @@ def test_unreadable_folder_keeps_its_albums(library: Path, tmp_path: Path) -> No
     assert result.having("gone") == []
     assert [a.folder for a in result.having("error")] == ["Various"]
     assert query(db, "SELECT COUNT(*) FROM album") == [(3,)]
+
+
+def counting_reader(reads: list[str]):
+    def read(path: Path) -> AudioFile:
+        reads.append(path.name)
+        return fake_read(path)
+
+    return read
+
+
+def test_scan_only_below_given_folders(library: Path, tmp_path: Path) -> None:
+    db = tmp_path / "music.db"
+    run(library, db, exclude=frozenset({Path("Incoming")}))
+    scanned = query(db, "SELECT value FROM meta WHERE key = 'scanned'")
+    other = ALBUM.parent / "Johann Sebastian Bach – Goldberg-Variationen (1981) [ripped]"
+    write(library / other / "01 Aria.flac", b"g" * 100)
+    for p in (library / VARIOUS).iterdir():
+        p.unlink()
+    (library / VARIOUS).rmdir()
+    reads: list[str] = []
+    result = scan(None, db, read=counting_reader(reads), only=frozenset({ALBUM.parent}))
+    assert reads == ["01 Aria.flac"]
+    assert [a.folder for a in result.albums] == [ALBUM.as_posix(), other.as_posix()]
+    assert verdict(result) == (
+        "2 albums with 3 tracks recorded below Johann Sebastian Bach; "
+        "1 new, 0 changed, 0 gone"
+    )
+    # Various is gone from the share, but outside the scan it stays recorded.
+    assert query(db, "SELECT COUNT(*) FROM album") == [(4,)]
+    assert query(db, "SELECT value FROM meta WHERE key = 'scanned'") == scanned
+    # An absolute path inside the source counts as relative to it. A folder with
+    # no albums left is refused like an empty share.
+    only = frozenset({library / VARIOUS.parent})
+    with pytest.raises(Refusal, match="1 of 1 recorded albums are gone"):
+        scan(None, db, read=fake_read, only=only)
+    result = scan(None, db, read=fake_read, only=only, allow_missing=True)
+    assert [a.status for a in result.albums] == ["gone"]
+
+
+def test_only_refusals(library: Path, tmp_path: Path) -> None:
+    db = tmp_path / "music.db"
+    run(library, db, exclude=frozenset({Path("Incoming")}))
+    with pytest.raises(Refusal, match="--only Nope: no such folder"):
+        run(None, db, only=frozenset({Path("Nope")}))
+    with pytest.raises(Refusal, match="inside Incoming, which scans skip"):
+        run(None, db, only=frozenset({Path("Incoming/New Band - Demo")}))
+    with pytest.raises(Refusal, match="not a folder of the source"):
+        run(None, db, only=frozenset({tmp_path}))
+
+
+def test_renamed_folder_keeps_its_album(library: Path, tmp_path: Path) -> None:
+    db = tmp_path / "music.db"
+    run(library, db, exclude=frozenset({Path("Incoming")}))
+    (album_id,) = query(db, f"SELECT id FROM album WHERE folder = '{ALBUM.as_posix()}'")
+    renamed = ALBUM.parent / f"{ALBUM.name} [vinyl]"
+    (library / ALBUM).rename(library / renamed)
+    changed = library / renamed / "02 Andante.flac"
+    changed.write_bytes(b"B" * 100)
+    os.utime(changed, ns=(1, 1))
+    reads: list[str] = []
+    result = scan(None, db, read=counting_reader(reads))
+    assert reads == ["02 Andante.flac"]
+    assert [a.folder for a in result.having("renamed")] == [renamed.as_posix()]
+    assert result.having("gone") == []
+    assert verdict(result).endswith("0 new, 0 changed, 1 renamed, 0 gone")
+    assert query(db, f"SELECT id FROM album WHERE folder = '{renamed.as_posix()}'") == [
+        album_id
+    ]
+    assert query(
+        db, "SELECT markers FROM album_overview WHERE folder LIKE '%vinyl%'"
+    ) == [("owned ripped vinyl",)]
+
+
+def test_renames_do_not_count_as_gone(tmp_path: Path) -> None:
+    src = tmp_path / "music"
+    names = [f"Band {n}/Band {n} – Album (1990)" for n in range(5)]
+    for name in names:
+        write(src / name / f"01 Song {name[:6]}.flac", name.encode())
+    db = tmp_path / "music.db"
+    run(src, db)
+    for name in names:
+        (src / name).rename(src / f"{name} [found]")
+    reads: list[str] = []
+    result = scan(None, db, read=counting_reader(reads))
+    assert reads == []
+    assert len(result.having("renamed")) == 5
+    assert query(db, "SELECT COUNT(*) FROM album WHERE folder LIKE '%[found]'") == [(5,)]
+
+
+def test_find(library: Path, tmp_path: Path) -> None:
+    db = tmp_path / "music.db"
+    write(src_nfd := library / "Frédéric Chopin/Nocturnes (1965)" / "01 Op.9.flac")
+    write(library / "AC-DC/AC-DC – Back in Black (1980)" / "01 Hells Bells.flac")
+    run(library, db, exclude=frozenset({Path("Incoming")}))
+    con = open_readonly(db)
+    try:
+        assert find(con, ["j.", "s.", "bach"]) == [ALBUM.as_posix()]
+        assert find(con, ["AC/DC"]) == ["AC-DC/AC-DC – Back in Black (1980)"]
+        assert find(con, ["Frédéric", "nocturnes"]) == [
+            src_nfd.parent.relative_to(library).as_posix()
+        ]
+        assert find(con, ["SCIENCE", "things", "found"]) == [DISC.as_posix()]
+        assert find(con, ["bach", "goldberg"]) == []
+    finally:
+        con.close()
+
+
+def test_find_command(
+    library: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "music.db"
+    run(library, db, exclude=frozenset({Path("Incoming")}))
+    assert main(["--db", str(db), "find", "forum", "west"]) == 0
+    assert capsys.readouterr().out == f"{VARIOUS.as_posix()}\n"
+    assert main(["--db", str(db), "find", "nothing", "here"]) == 1
+    assert capsys.readouterr().out == ""
+    assert main(["--db", str(tmp_path / "none.db"), "find", "bach"]) == 2
+    assert not (tmp_path / "none.db").exists()
+
+
+def tagged_reader(album: str, reads: list[str] | None = None, mbid: str | None = None):
+    """fake_read, but every file carries the given album tag; a file holding
+    "other" gets the album tag "Other"."""
+
+    def read(path: Path) -> AudioFile:
+        if reads is not None:
+            reads.append(path.name)
+        audio = fake_read(path)
+        audio.tags.album = "Other" if path.read_bytes() == b"other" else album
+        audio.tags.musicbrainz_album_id = mbid
+        return audio
+
+    return read
+
+
+def test_parse_path_takes_markers_from_every_folder() -> None:
+    info = parse_path(
+        Path(
+            "Frédéric Chopin/Frédéric Chopin – The Chopin Collection (1991) [ripped] "
+            "[owned] {musicbrainz-f5845f45-9d74-47c9-b819-43ba4cc51c9f}/CD 1"
+        )
+    )
+    assert info.markers == ("ripped", "owned")
+    assert (info.year, info.musicbrainz_id) == (
+        1991,
+        "f5845f45-9d74-47c9-b819-43ba4cc51c9f",
+    )
+    info = parse_path(
+        Path("The Doors/Box (2012) [hires] [found]/Full Circle (1972) [found]")
+    )
+    assert (info.title, info.year, info.markers) == (
+        "Full Circle",
+        1972,
+        ("hires", "found"),
+    )
+
+
+def test_group_albums() -> None:
+    def tags(album: str | None, mb: str | None = None) -> FolderTags:
+        return FolderTags(album, mb)
+
+    folders = {
+        Path("A/Live (1990)/CD 1"): tags("Live"),
+        Path("A/Live (1990)/CD 2"): tags(None),
+        Path("B/Set/Set – Disc 01"): tags("Set"),
+        Path("B/Set/Set – Disc 02"): tags("Set"),
+        Path("C/Box/First"): tags("First"),
+        Path("C/Box/Second"): tags("Second"),
+        Path("D/Pair/One"): tags("Same", "id-1"),
+        Path("D/Pair/Two"): tags("Same", "id-2"),
+        Path("E/Lonely/Part"): tags("Lonely"),
+        Path("F/Mixed"): tags("Mixed"),
+        Path("F/Mixed/Bonus"): tags("Mixed"),
+        Path("G/Album"): tags("Album"),
+    }
+    album = group_albums(folders)
+    assert album[Path("A/Live (1990)/CD 2")] == Path("A/Live (1990)")
+    assert album[Path("B/Set/Set – Disc 02")] == Path("B/Set")
+    assert album[Path("C/Box/Second")] == Path("C/Box/Second")
+    assert album[Path("D/Pair/Two")] == Path("D/Pair/Two")
+    assert album[Path("E/Lonely/Part")] == Path("E/Lonely/Part")
+    assert album[Path("F/Mixed/Bonus")] == Path("F/Mixed/Bonus")
+    assert album[Path("G/Album")] == Path("G/Album")
+
+
+LIVE = Path("Band/Band – Live (1990) [ripped] [owned]")
+
+
+def test_disc_folders_are_one_album(tmp_path: Path) -> None:
+    src = tmp_path / "music"
+    write(src / LIVE / "CD 1" / "01 Intro.flac", b"a" * 10)
+    write(src / LIVE / "CD 2" / "01 Encore.flac", b"b" * 10)
+    db = tmp_path / "music.db"
+    result = run(src, db)
+    assert [(a.folder, a.status) for a in result.albums] == [(LIVE.as_posix(), "new")]
+    assert verdict(result).startswith("1 album with 2 tracks recorded; 1 new")
+    assert query(db, "SELECT file FROM track ORDER BY file") == [
+        ("CD 1/01 Intro.flac",),
+        ("CD 2/01 Encore.flac",),
+    ]
+    assert query(db, "SELECT year, markers FROM album_overview") == [
+        (1990, "owned ripped")
+    ]
+    reads: list[str] = []
+    result = scan(None, db, read=counting_reader(reads))
+    assert reads == []
+    assert [a.status for a in result.albums] == ["unchanged"]
+
+
+def test_discs_merge_and_split_without_reading_again(tmp_path: Path) -> None:
+    src = tmp_path / "music"
+    box = Path("Band/Band – Anthology")
+    write(src / box / "Anthology – Disc A" / "01 Early.flac", b"a" * 10)
+    db = tmp_path / "music.db"
+    scan(src, db, read=tagged_reader("Anthology"))
+    (track_id,) = query(db, "SELECT id FROM track")
+    assert query(db, "SELECT folder FROM album") == [
+        ((box / "Anthology – Disc A").as_posix(),)
+    ]
+
+    # A second disc with the same album tag: both become one album. The track
+    # recorded before is moved, not read again, and as all recorded tracks come
+    # from one album, that album's row is kept for it.
+    write(src / box / "Anthology – Disc B" / "01 Late.flac", b"b" * 10)
+    reads: list[str] = []
+    result = scan(None, db, read=tagged_reader("Anthology", reads))
+    assert reads == ["01 Late.flac"]
+    assert [(a.folder, a.status, a.counts()) for a in result.albums] == [
+        (box.as_posix(), "renamed", "1 new")
+    ]
+    assert query(db, "SELECT folder FROM album") == [(box.as_posix(),)]
+    assert query(db, "SELECT id, file FROM track WHERE file LIKE '%Early%'") == [
+        (track_id[0], "Anthology – Disc A/01 Early.flac")
+    ]
+
+    # Disc B retagged as another album: the discs are albums of their own again.
+    retagged = src / box / "Anthology – Disc B" / "01 Late.flac"
+    retagged.write_bytes(b"other")
+    os.utime(retagged, ns=(1, 1))
+    result = scan(None, db, read=tagged_reader("Anthology"))
+    assert sorted(a.folder for a in result.having("new")) == [
+        (box / "Anthology – Disc A").as_posix(),
+        (box / "Anthology – Disc B").as_posix(),
+    ]
+    assert query(db, "SELECT COUNT(*) FROM album") == [(2,)]
+    assert query(db, f"SELECT file FROM track WHERE id = {track_id[0]}") == [
+        ("01 Early.flac",)
+    ]
+
+
+def test_box_of_albums_stays_apart(tmp_path: Path) -> None:
+    src = tmp_path / "music"
+    write(src / "Band/Band – Box [found]/First (1970)" / "01 A.flac", b"a" * 10)
+    write(src / "Band/Band – Box [found]/Second (1971)" / "01 B.flac", b"b" * 10)
+    db = tmp_path / "music.db"
+    result = run(src, db)
+    assert len(result.having("new")) == 2
+    assert query(db, "SELECT title, year, markers FROM album_overview ORDER BY year") == [
+        ("First", 1970, "found"),
+        ("Second", 1971, "found"),
+    ]
+
+
+def test_renamed_disc_album_keeps_its_row(tmp_path: Path) -> None:
+    src = tmp_path / "music"
+    write(src / LIVE / "CD 1" / "01 Intro.flac", b"a" * 10)
+    write(src / LIVE / "CD 2" / "01 Encore.flac", b"b" * 10)
+    db = tmp_path / "music.db"
+    run(src, db)
+    (album_id,) = query(db, "SELECT id FROM album")
+    vinyl = LIVE.parent / f"{LIVE.name} [vinyl]"
+    (src / LIVE).rename(src / vinyl)
+    reads: list[str] = []
+    result = scan(None, db, read=counting_reader(reads))
+    assert reads == []
+    assert [(a.status, a.renamed_from) for a in result.albums] == [
+        ("renamed", LIVE.as_posix())
+    ]
+    assert query(db, "SELECT id, markers FROM album_overview") == [
+        (album_id[0], "owned ripped vinyl")
+    ]
+
+
+def test_only_on_a_disc_folder_scans_the_album(tmp_path: Path) -> None:
+    src = tmp_path / "music"
+    write(src / LIVE / "CD 1" / "01 Intro.flac", b"a" * 10)
+    db = tmp_path / "music.db"
+    run(src, db)
+    write(src / LIVE / "CD 2" / "01 Encore.flac", b"b" * 10)
+    result = run(None, db, only=frozenset({LIVE / "CD 1"}))
+    assert result.only == frozenset({LIVE})
+    assert [(a.folder, a.status, a.counts()) for a in result.albums] == [
+        (LIVE.as_posix(), "changed", "1 new")
+    ]
+
+
+def test_old_database_format_is_upgraded(library: Path, tmp_path: Path) -> None:
+    db = tmp_path / "music.db"
+    run(library, db, exclude=frozenset({Path("Incoming")}))
+    # Format 1 took the markers from the album folder's own name only.
+    con = sqlite3.connect(db)
+    con.execute("UPDATE meta SET value = '1' WHERE key = 'format'")
+    con.execute("DELETE FROM album_marker")
+    con.execute("UPDATE album SET scanned = '2000-01-01'")
+    con.commit()
+    con.close()
+    result = run(None, db)
+    assert all(a.status == "unchanged" for a in result.albums)
+    assert query(db, "SELECT value FROM meta WHERE key = 'format'") == [("2",)]
+    assert query(db, "SELECT markers FROM album_overview ORDER BY folder") == [
+        ("found",),
+        ("owned ripped",),
+        ("ripped",),
+    ]
+    assert query(db, "SELECT DISTINCT scanned FROM album") == [("2000-01-01",)]
+
+
+def test_discs_recorded_apart_are_merged(tmp_path: Path) -> None:
+    src = tmp_path / "music"
+    box = Path("Band/Band – Anthology")
+    for disc in ("Disc A", "Disc B"):
+        write(src / box / f"Anthology – {disc}" / f"01 {disc}.flac", disc.encode())
+    db = tmp_path / "music.db"
+    # Recorded with different album tags, as two albums.
+    base = tagged_reader("Anthology")
+
+    def apart(path: Path) -> AudioFile:
+        audio = base(path)
+        audio.tags.album = path.parent.name
+        return audio
+
+    scan(src, db, read=apart)
+    assert query(db, "SELECT COUNT(*) FROM album") == [(2,)]
+    # Retagged with one album name, which the inventory learns from the files.
+    for disc in ("Disc A", "Disc B"):
+        f = src / box / f"Anthology – {disc}" / f"01 {disc}.flac"
+        os.utime(f, ns=(1, 1))
+    result = scan(None, db, read=tagged_reader("Anthology"))
+    assert [(a.folder, a.status) for a in result.albums] == [
+        (box.as_posix(), "new"),
+        ((box / "Anthology – Disc A").as_posix(), "merged"),
+        ((box / "Anthology – Disc B").as_posix(), "merged"),
+    ]
+    assert result.albums[0].sources == [
+        (box / "Anthology – Disc A").as_posix(),
+        (box / "Anthology – Disc B").as_posix(),
+    ]
+    assert verdict(result).startswith("1 album with 2 tracks recorded; 1 new")
+    assert query(db, "SELECT folder, tracks FROM album_overview") == [(box.as_posix(), 2)]

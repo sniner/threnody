@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .db import DbError, get_meta, open_readonly
+from .lookup import find, fold
 from .scan import Refusal, scan, verdict
 
 log = logging.getLogger("threnody")
@@ -34,6 +36,21 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    add_scan(commands)
+    p = commands.add_parser(
+        "find",
+        help="list the albums that match all words",
+        description=(
+            "Print the folder of every album whose folder name, title or credited "
+            "names contain all WORDs. Case, accents, spaces and punctuation are "
+            "ignored, so 'ac/dc' finds a folder named AC-DC."
+        ),
+    )
+    p.add_argument("words", nargs="+", metavar="WORD", help="a word to look for")
+    return parser.parse_args(argv)
+
+
+def add_scan(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     p = commands.add_parser(
         "scan",
         help="bring the inventory up to date with the library",
@@ -75,11 +92,21 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         ),
     )
     p.add_argument(
+        "--only",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="DIR",
+        help=(
+            "scan only this folder of SOURCE (relative to it); may be repeated; "
+            "albums elsewhere stay as recorded"
+        ),
+    )
+    p.add_argument(
         "--allow-missing",
         action="store_true",
         help="accept any number of albums that are gone from SOURCE",
     )
-    return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -88,6 +115,12 @@ def main(argv: list[str] | None = None) -> int:
         logging.DEBUG if args.verbose else logging.WARNING if args.quiet else logging.INFO
     )
     logging.basicConfig(level=level, format="%(message)s", stream=sys.stderr)
+    if args.command == "find":
+        return run_find(args.db, args.words)
+    return run_scan(args)
+
+
+def run_scan(args: argparse.Namespace) -> int:
     try:
         result = scan(
             args.source,
@@ -96,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             allow_missing=args.allow_missing,
             exclude=frozenset(args.exclude),
+            only=frozenset(args.only),
+            progress=sys.stderr.isatty(),
         )
     except Refusal as e:
         log.error("%s", e)
@@ -105,3 +140,31 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"{verdict(result)}; inventory in {args.db}")
     return 1 if result.errors else 0
+
+
+def run_find(db: Path, words: list[str]) -> int:
+    """Print the matching album folders; exit 1 when there is none, as grep does."""
+    if not any(map(fold, words)):
+        log.error("%s: no letters or digits to look for", " ".join(words))
+        return 2
+    try:
+        con = open_readonly(db)
+    except DbError as e:
+        log.error("%s", e)
+        return 2
+    try:
+        hits = find(con, words)
+        scanned = get_meta(con, "scanned")
+    finally:
+        con.close()
+    for folder in hits:
+        print(folder)
+    if not hits:
+        log.info(
+            "no album matches %s; the last full scan was %s, scan again if the "
+            "album was added since",
+            " ".join(words),
+            (scanned or "never").replace("T", " "),
+        )
+        return 1
+    return 0

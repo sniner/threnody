@@ -22,14 +22,22 @@ threnody needs Python 3.12 or later and runs on Linux and macOS.
 ## Usage
 
 ```
-threnody [--db FILE] [-v | -q] scan [-n] [-j N] [-x DIR]... [--allow-missing] [SOURCE]
+threnody [--db FILE] [-v | -q] scan [-n] [-j N] [-x DIR]... [--only DIR]...
+                                    [--allow-missing] [SOURCE]
+threnody [--db FILE] find WORD...
 ```
+
+`scan` brings the inventory up to date with the library:
 
 - `--db FILE`: the inventory (default: `threnody.db` in the current folder)
 - `-n`, `--dry-run`: show what would change, write nothing
 - `-j N`, `--jobs N`: albums read in parallel (default 4)
 - `-x DIR`, `--exclude DIR`: skip this folder of SOURCE, given relative to it;
   may be repeated (see [Settings](#settings))
+- `--only DIR`: scan only this folder of SOURCE, given relative to it (an
+  absolute path inside SOURCE works as well); may be repeated. Albums outside
+  these folders stay as they are recorded. A folder that may be one disc of an
+  album is widened to the folder above it, so the other discs are seen.
 - `--allow-missing`: accept any number of albums that are gone from SOURCE
 - `-v` logs every file read, `-q` only problems
 
@@ -37,10 +45,27 @@ SOURCE is only read, never written to. Example:
 
 ```
 threnody --db ~/music.db scan -x Incoming /mnt/nas/music
+threnody --db ~/music.db scan --only "Neil Young"
 ```
 
 Exit code 0 means everything was recorded, 1 that some files or folders could
 not be read (listed as warnings), 2 that the scan did not start.
+
+On a terminal, a scan reports every 10 seconds how many albums it has checked.
+When its output goes to a file or a pipe, these lines are left out.
+
+`find` prints the folder of every album whose folder name, title or credited
+names contain all the words:
+
+```
+threnody --db ~/music.db find neil young harvest
+```
+
+Case, accents, spaces and punctuation are ignored: `ac/dc` finds a folder
+named `AC-DC`, and `Frédéric` finds the name however the file system stores
+the accent. Track titles are not searched. `find` only reads the database.
+Exit code 0 means that at least one album matched, 1 that none did, 2 that the
+search did not start.
 
 ## Settings
 
@@ -57,11 +82,28 @@ are in the `meta` table under `exclude`, as a JSON list; edit them with
 
 ## Which folders are albums
 
-An album is a folder that holds audio files directly. threnody searches SOURCE
-at any depth, so a library laid out as `Artist/Album/` works as well as one with
-deeper folders. A subfolder with audio files is an album of its own, whatever
-its name: a box set with one folder per disc appears as one album per disc, with
-the box folder visible in the album's path.
+An album is a folder that holds audio files directly, or a folder whose
+subfolders are the discs of one album. threnody searches SOURCE at any depth, so
+a library laid out as `Artist/Album/` works as well as one with deeper folders.
+
+The subfolders of a folder that holds no audio files itself are the discs of
+one album if all of them are named like `CD 1`, `CD2` or `Disc 3`, or if there
+are several and their tags agree on the album name and, where they have one, on
+the MusicBrainz album id. Otherwise each of them is an album of its own, as the
+albums of a box set or a series carry their own names in the tags. The folders
+directly below the folder artist are always albums of their own.
+
+```
+Artist/Album (1990) [ripped]/CD 1/            one album, Album (1990)
+Artist/Album (1990) [ripped]/CD 2/
+Artist/Anthology/Anthology – Disc 01/         one album if the tags agree
+Artist/Anthology/Anthology – Disc 02/         on the album name
+Artist/Box [found]/First Album (1970)/        two albums
+Artist/Box [found]/Second Album (1971)/
+```
+
+A folder with audio files and subfolders with more of them gives one album for
+the folder and one for each subfolder.
 
 The top-level folder an album lives in is recorded as its *folder artist*, as
 named. What the tags say is recorded separately (see below), so a library that
@@ -78,14 +120,23 @@ skipped.
 | Table | Content |
 |-------|---------|
 | `album` | one row per album folder: path, folder artist, title, year, original year, date, MusicBrainz release id |
-| `album_marker` | the `[marker]` tokens of the folder name, such as `owned`, `ripped`, `hires` |
-| `track` | one row per audio file: disc and track number, title, format, lossless, duration, bit rate, sample rate, bit depth, channels, size, modification time, plus the album, date and MusicBrainz id tags as written in the file |
+| `album_marker` | the `[marker]` tokens of every folder in the album's path and of its disc folders, such as `vinyl`, `ripped`, `hires` |
+| `track` | one row per audio file: the file relative to the album folder (`CD 1/01 Intro.flac` for a disc folder), disc and track number, title, format, lossless, duration, bit rate, sample rate, bit depth, channels, size, modification time, plus the album, date and MusicBrainz id tags as written in the file |
 | `genre`, `track_genre` | the genres of each track; a tag holding `Rock;Live Performance` gives two |
 | `artist`, `track_credit` | every name credited on a track, with the role the tag gave it: `artist`, `album_artist`, `composer`, `performer` or `conductor` |
-| `meta` | format version, SOURCE, excluded folders, time of the last scan |
+| `meta` | format version, SOURCE, excluded folders, time of the last full scan (without `--only`) |
+
+`track.format` is one of `flac`, `alac`, `aac`, `mp3`, `dsd`, `vorbis`,
+`opus`, `wav` and `aiff`, always in lower case.
+
+Folder and file names are stored as the file system lists them. A share
+mounted on macOS lists `é` as `e` followed by a combining accent, so a name
+typed into a query with `=` or `LIKE` may not match it. `find` has no such
+problem.
 
 An album's title, date and MusicBrainz id are the values most of its tracks
-agree on; a folder whose files have no tags gets them from the folder name. The
+agree on; a folder whose files have no tags gets them from the folder name, the
+year and id from the innermost folder of the path that has one. The
 year is the first four digits of the date, `original_year` those of the
 `originaldate` tag where there is one.
 
@@ -117,11 +168,23 @@ A scan compares each file's size and modification time with the inventory and
 reads only new or changed files. A scan over an unchanged library costs one
 stat per file: seconds on a local disk, about a minute for 20,000 files on a
 network share. Albums and files that are gone from SOURCE are removed from the
-inventory; a renamed folder counts as gone and new.
+inventory.
+
+A renamed folder keeps its tracks. When a recorded folder is gone and a new
+folder holds exactly the same file names, the scan records the new name and
+reads only the files whose size or modification time changed. If the same file
+names occur in more than one gone or new folder, those folders count as gone
+and new. Likewise, when disc folders become one album or one album becomes
+several, the tracks move to the new albums and only changed files are read.
+
+A scan into an inventory written by an older threnody also sets the markers of
+every album again, without reading any file.
 
 If more than 5% of the recorded albums (at least 3) are gone at once, the scan
 stops before writing anything. That is usually an unmounted or incomplete share.
-Pass `--allow-missing` if the albums were removed on purpose.
+Renamed folders do not count, and with `--only` the 5% are counted among the
+albums below the given folders. Pass `--allow-missing` if the albums were
+removed on purpose.
 
 A file whose tags cannot be read is still recorded with its name, size and
 suffix, the scan reports it as a warning, and every later scan tries it again.

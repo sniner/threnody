@@ -1,6 +1,7 @@
 """Finding album folders and reading what their names say."""
 
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,6 +17,7 @@ MARKER_RE = re.compile(r"\s*\[([^\]]+)\]")
 MUSICBRAINZ_RE = re.compile(r"\s*\{musicbrainz-([0-9a-f-]{36})\}")
 YEAR_RE = re.compile(r"\s*\((\d{4})(?:-\d\d){0,2}\)")
 LEADING_YEAR_RE = re.compile(r"^(\d{4}) - ")
+DISC_RE = re.compile(r"(?:CD|Disc|Disk) ?\d+", re.IGNORECASE)
 
 
 def is_skipped(name: str) -> bool:
@@ -26,22 +28,29 @@ def is_audio(name: str) -> bool:
     return Path(name).suffix.lower() in AUDIO_SUFFIXES
 
 
+def holds_audio(folder: Path) -> bool:
+    return any(not is_skipped(p.name) and is_audio(p.name) for p in folder.iterdir())
+
+
 @dataclass
 class Discovery:
-    # Album folder relative to the root -> names of its audio files, sorted.
-    albums: dict[Path, list[str]] = field(default_factory=dict)
+    # Folder relative to the root -> names of the audio files directly in it, sorted.
+    folders: dict[Path, list[str]] = field(default_factory=dict)
     # Folders that could not be read, relative to the root, with the reason.
     unreadable: dict[Path, str] = field(default_factory=dict)
 
 
-def find_albums(root: Path, exclude: frozenset[Path] = frozenset()) -> Discovery:
+def find_audio_folders(
+    root: Path,
+    exclude: frozenset[Path] = frozenset(),
+    only: frozenset[Path] = frozenset(),
+) -> Discovery:
     """Find the folders below root that hold audio files directly.
 
-    Paths in the result and in exclude are relative to root. A subfolder with audio
-    files is an album of its own, whatever its name, so a box set appears as one
-    album per disc folder. A folder that cannot be read is listed in
-    Discovery.unreadable rather than raising; the caller must not treat albums below
-    it as gone.
+    Paths in the result, in exclude and in only are relative to root; with only,
+    the search covers just those folders. Which of the folders are albums is up to
+    group_albums. A folder that cannot be read is listed in Discovery.unreadable
+    rather than raising; the caller must not treat albums below it as gone.
 
     Path.walk tells files from folders without a stat per entry, which matters on
     a network share; the only stat per file is the one the scan makes for size and
@@ -53,16 +62,63 @@ def find_albums(root: Path, exclude: frozenset[Path] = frozenset()) -> Discovery
         folder = Path(e.filename or root)
         found.unreadable[folder.relative_to(root)] = e.strerror or str(e)
 
-    for folder, dirnames, filenames in root.walk(on_error=on_error):
-        rel = folder.relative_to(root)
-        dirnames[:] = sorted(
-            d for d in dirnames if not is_skipped(d) and rel / d not in exclude
-        )
-        audio = sorted(f for f in filenames if not is_skipped(f) and is_audio(f))
-        if audio and folder != root:
-            found.albums[rel] = audio
-    found.albums = dict(sorted(found.albums.items()))
+    for start in sorted(only) or [Path()]:
+        for folder, dirnames, filenames in (root / start).walk(on_error=on_error):
+            rel = folder.relative_to(root)
+            dirnames[:] = sorted(
+                d for d in dirnames if not is_skipped(d) and rel / d not in exclude
+            )
+            audio = sorted(f for f in filenames if not is_skipped(f) and is_audio(f))
+            if audio and folder != root:
+                found.folders[rel] = audio
+    found.folders = dict(sorted(found.folders.items()))
     return found
+
+
+@dataclass(frozen=True)
+class FolderTags:
+    """The album and MusicBrainz album id most files of a folder agree on."""
+
+    album: str | None
+    musicbrainz_id: str | None
+
+
+def disc_parent(folder: Path, audio_folders: Mapping[Path, object]) -> Path | None:
+    """The folder above folder if it can be an album made of disc folders: not an
+    artist folder and holding no audio files itself."""
+    parent = folder.parent
+    if len(parent.parts) >= 2 and parent not in audio_folders:
+        return parent
+    return None
+
+
+def group_albums(folders: Mapping[Path, FolderTags]) -> dict[Path, Path]:
+    """Return the album folder of every folder holding audio files.
+
+    The folders below a folder without audio files of its own are the discs of
+    one album, the folder above them, if all of them are named like "CD 1" or
+    "Disc 2", or if there are several and their tags agree on the album and on
+    the MusicBrainz album id where there is one. Otherwise, and always directly
+    below an artist folder, every folder is an album of its own: the albums of a
+    box set or a series carry their own album names.
+    """
+    siblings: dict[Path, list[Path]] = {}
+    for folder in folders:
+        if (parent := disc_parent(folder, folders)) is not None:
+            siblings.setdefault(parent, []).append(folder)
+    album = {folder: folder for folder in folders}
+    for parent, discs in siblings.items():
+        if is_one_album(discs, folders):
+            album.update((disc, parent) for disc in discs)
+    return album
+
+
+def is_one_album(discs: list[Path], folders: Mapping[Path, FolderTags]) -> bool:
+    if all(DISC_RE.fullmatch(d.name) for d in discs):
+        return True
+    names = {folders[d].album for d in discs}
+    ids = {folders[d].musicbrainz_id for d in discs} - {None}
+    return len(discs) > 1 and len(names) == 1 and None not in names and len(ids) < 2
 
 
 @dataclass(frozen=True)
@@ -96,3 +152,19 @@ def parse_folder(name: str) -> FolderInfo:
     _, dash, after = rest.partition(" – ")
     title = (after if dash else rest).strip(" -")
     return FolderInfo(title or name, year, markers, mb.group(1) if mb else None)
+
+
+def parse_path(folder: Path, discs: Iterable[Path] = ()) -> FolderInfo:
+    """Read title, year, markers and MusicBrainz id from an album folder path.
+
+    The markers of every folder in the path count, so an album in a box folder
+    marked [found] is found as well, and so do those of the album's disc folders,
+    given in discs relative to folder. Year and id come from the innermost folder
+    of the path that names one, the title from the album folder itself.
+    """
+    infos = [parse_folder(name) for name in folder.parts]
+    below = [parse_folder(name) for disc in discs for name in disc.parts]
+    markers = tuple(dict.fromkeys(m for info in infos + below for m in info.markers))
+    year = next((i.year for i in reversed(infos) if i.year), None)
+    mb = next((i.musicbrainz_id for i in reversed(infos) if i.musicbrainz_id), None)
+    return FolderInfo(infos[-1].title, year, markers, mb)
