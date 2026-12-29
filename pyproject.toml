@@ -8,26 +8,38 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 classifiers = [
-    "Private :: Do Not Upload",
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Sound/Audio",
+    "Typing :: Typed",
 ]
 dependencies = ["mutagen>=1.47"]
+
+[project.urls]
+Repository = "https://github.com/sniner/threnody"
+Changelog = "https://github.com/sniner/threnody/blob/main/CHANGELOG.md"
 
 [project.scripts]
 threnody = "threnody.cli:main"
 
 [build-system]
-requires = ["uv_build>=0.13.1,<0.14.0"]
+requires = ["uv_build>=0.13.1,<0.15.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
-dev = ["pytest>=8.3.5,<9", "ruff>=0.12"]
+dev = ["basedpyright>=1.31.0", "pytest>=8.3.5,<9", "ruff>=0.12"]
 
 [tool.pytest.ini_options]
 addopts = "-ra -q"
 testpaths = ["tests"]
 
-[tool.pyright]
+[tool.basedpyright]
 typeCheckingMode = "standard"
 venvPath = "."
 venv = ".venv"
