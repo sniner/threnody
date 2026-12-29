@@ -1,6 +1,7 @@
 """A scan of the library: find albums, read changed files, update the database."""
 
 import concurrent.futures
+import contextlib
 import datetime
 import logging
 import sqlite3
@@ -17,14 +18,22 @@ from .db import (
     RecordedTrack,
     get_exclude,
     get_meta,
+    open_copy,
     open_db,
     prune_unused,
     recorded_albums,
     recorded_tracks,
     set_exclude,
     set_meta,
+    upgrade,
 )
-from .library import find_audio_folders, holds_audio
+from .library import (
+    Discovery,
+    LibraryError,
+    find_audio_folders,
+    listed_folder,
+    resolve_only,
+)
 from .tags import Reader, TagError, read_audio
 from .writer import Writer
 
@@ -41,7 +50,8 @@ log = logging.getLogger(__name__)
 
 
 class Refusal(Exception):
-    """The scan cannot start; the message says why and what to do."""
+    """The scan cannot be done, nothing was written; the message says why and what to
+    do."""
 
 
 @dataclass
@@ -88,8 +98,13 @@ def scan_folder(
             st = (folder / name).stat()
             rec = recorded.get(f"{recorded_as}/{name}")
             entry = FileScan(name, st.st_size, st.st_mtime_ns, "unchanged", rec)
-            if rec is None or (rec.size, rec.mtime_ns) != (st.st_size, st.st_mtime_ns):
-                entry.status = "new" if rec is None else "changed"
+            if rec is None:
+                entry.status = "new"
+            elif (rec.size, rec.mtime_ns) != (st.st_size, st.st_mtime_ns):
+                entry.status = "changed"
+            elif rec.outdated:
+                entry.status = "reread"
+            if entry.status != "unchanged":
                 log.debug("reading %s", folder / name)
                 try:
                     entry.audio = ctx.read(folder / name)
@@ -117,15 +132,20 @@ def scan_all(
             ): rel
             for rel, names in folders.items()
         }
-        for future in concurrent.futures.as_completed(futures):
-            results[futures[future]] = future.result()
-            if ctx.progress and time.monotonic() - last_report > 10:
-                log.info(
-                    "checking for new and changed files: %d of %d folders done",
-                    len(results),
-                    len(folders),
-                )
-                last_report = time.monotonic()
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                results[futures[future]] = future.result()
+                if ctx.progress and time.monotonic() - last_report > 10:
+                    log.info(
+                        "checking for new and changed files: %d of %d folders done",
+                        len(results),
+                        len(folders),
+                    )
+                    last_report = time.monotonic()
+        except BaseException:
+            # Otherwise leaving the with block waits until every folder is read.
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
     return [results[rel] for rel in folders]
 
 
@@ -215,9 +235,8 @@ def check_gone(
         )
 
 
-def resolve_source(con: sqlite3.Connection, source: Path | None) -> Path:
+def resolve_source(source: Path | None, recorded: str | None) -> Path:
     if source is None:
-        recorded = get_meta(con, "source")
         if recorded is None:
             raise Refusal(
                 "this database has no source yet, name the library folder to scan"
@@ -226,75 +245,49 @@ def resolve_source(con: sqlite3.Connection, source: Path | None) -> Path:
         log.info("scanning %s, the source recorded in the database", source)
     if not source.is_dir():
         raise Refusal(f"{source}: no such directory, check that the share is mounted")
-    return source
+    # Saved in the database, so it has to be valid from every folder.
+    return source.absolute()
 
 
 def resolve_exclude(
-    con: sqlite3.Connection, source: Path, exclude: frozenset[Path]
+    source: Path, exclude: frozenset[Path], saved: frozenset[Path]
 ) -> frozenset[Path]:
-    """Combine --exclude with the folders saved in the database; a database
-    without any gets the folders of this scan, so later scans need no options."""
-    for rel in sorted(exclude):
-        if not (source / rel).is_dir():
-            raise Refusal(f"--exclude {rel}: no such folder in the source")
-    saved = get_exclude(con)
-    if saved is None:
-        set_exclude(con, exclude)
-    else:
-        for rel in sorted(saved):
-            if not (source / rel).is_dir():
-                raise Refusal(
-                    f"{rel}: no such folder in the source; it is excluded in the "
-                    "database, remove it from meta.exclude with sqlite3"
-                )
-        exclude = exclude | saved
-    if exclude:
-        log.info("skipping %s", folders(exclude))
-    return exclude
-
-
-def resolve_only(
-    source: Path, only: frozenset[Path], exclude: frozenset[Path]
-) -> frozenset[Path]:
-    """Check the folders of --only and make them relative to source; an absolute
-    path inside source is accepted, as the shell completes one. A folder that may
-    be a disc of an album is widened to the album, so its other discs are seen."""
+    """Combine --exclude with the folders saved in the database, all relative to
+    source and named as listed."""
     result = set()
-    for rel in sorted(only):
-        if rel.is_absolute():
-            if not rel.is_relative_to(source):
-                raise Refusal(f"--only {rel}: not a folder of the source {source}")
-            rel = rel.relative_to(source)
-        if rel == Path():
-            raise Refusal(f"--only {source}: the whole source, scan without --only")
-        if not (source / rel).is_dir():
-            raise Refusal(f"--only {rel}: no such folder in the source")
-        if skipped := next((x for x in sorted(exclude) if rel.is_relative_to(x)), None):
-            raise Refusal(
-                f"--only {rel}: inside {skipped}, which scans skip "
-                "(given with --exclude or saved in meta.exclude)"
-            )
-        if len(rel.parts) > 2 and is_disc_folder(source, rel):
-            log.info(
-                "--only %s: scanning %s as a whole, its folders may be the discs "
-                "of one album",
-                rel,
-                rel.parent,
-            )
-            rel = rel.parent
-        result.add(rel)
+    for folders_given, hint in (
+        (exclude, "--exclude {}"),
+        (saved, "{}; it is excluded in the database, correct meta.exclude with sqlite3"),
+    ):
+        for folder in sorted(folders_given):
+            try:
+                rel = listed_folder(source, folder)
+            except LibraryError as e:
+                raise Refusal(hint.format(e)) from e
+            if rel == Path():
+                raise Refusal(hint.format(f"{folder}: this is the whole library"))
+            result.add(rel)
+    if result:
+        log.info("skipping %s", folders(result))
     return frozenset(result)
-
-
-def is_disc_folder(source: Path, rel: Path) -> bool:
-    try:
-        return holds_audio(source / rel) and not holds_audio(source / rel.parent)
-    except OSError as e:
-        raise Refusal(f"--only {rel}: cannot read it ({e.strerror or e})") from e
 
 
 def folders(paths: Collection[Path]) -> str:
     return ", ".join(p.as_posix() for p in sorted(paths))
+
+
+def open_for_scan(db_path: Path, dry_run: bool) -> sqlite3.Connection:
+    """Open the inventory. A dry run and a scan that creates the database get one in
+    memory, so nothing is on disk before the arguments are checked."""
+    if not db_path.parent.is_dir():
+        raise Refusal(f"{db_path}: its directory does not exist, create it first")
+    if is_new(db_path):
+        return open_db(None)
+    return open_copy(db_path) if dry_run else open_db(db_path)
+
+
+def is_new(db_path: Path) -> bool:
+    return not db_path.exists() or (db_path.is_file() and not db_path.stat().st_size)
 
 
 def scan(
@@ -312,37 +305,55 @@ def scan(
     """Bring the inventory in db_path up to date with source, or with the folders
     of source given in only; a dry run changes nothing, not even a database that
     does not exist yet. progress logs a line every 10 seconds while files are
-    checked."""
+    checked.
+
+    Raises Refusal if the scan cannot be done; nothing is written then.
+    """
     started = datetime.datetime.now()
-    if not db_path.exists() and not db_path.parent.is_dir():
-        raise Refusal(f"{db_path}: its directory does not exist, create it first")
     try:
-        con = open_db(None if dry_run and not db_path.exists() else db_path)
+        with contextlib.closing(open_for_scan(db_path, dry_run)) as con:
+            source = resolve_source(source, get_meta(con, "source"))
+            saved = get_exclude(con)
+        exclude = resolve_exclude(source, exclude, saved or frozenset())
+        try:
+            only = resolve_only(source, only, exclude)
+        except LibraryError as e:
+            raise Refusal(f"--only {e}") from e
+        ctx = Context(source, read, started.date().isoformat(), progress)
+        db = open_for_scan(db_path, dry_run) if dry_run else open_db(db_path)
+        with contextlib.closing(db) as con:
+            # Taken before the files are read, so that a database that is locked or
+            # read-only is noticed now and not after minutes.
+            con.execute("BEGIN IMMEDIATE")
+            upgrade(con)
+            result = scan_into(con, ctx, jobs, allow_missing, exclude, only, started)
+            record_scan(con, ctx, result, exclude if saved is None else None)
+            # The commit waits for programs that are reading the database.
+            con.execute("PRAGMA busy_timeout = 60000")
+            con.commit()
     except DbError as e:
         raise Refusal(str(e)) from e
-    try:
-        source = resolve_source(con, source)
-        exclude = resolve_exclude(con, source, exclude)
-        only = resolve_only(source, only, exclude)
-        ctx = Context(source, read, started.date().isoformat(), progress)
-        result = scan_into(con, ctx, jobs, allow_missing, exclude, only, started)
-        if int(get_meta(con, "format") or FORMAT) < 2:
-            log.info(
-                "inventory written by an older threnody: taking the markers of every "
-                "album from all folders of its path"
-            )
-            Writer(con, ctx.today).refresh_all()
-        if dry_run:
-            con.rollback()
-        else:
-            set_meta(con, "source", str(source))
-            set_meta(con, "format", str(FORMAT))
-            if not only:
-                set_meta(con, "scanned", started.isoformat(timespec="seconds"))
-            con.commit()
-    finally:
-        con.close()
+    except sqlite3.OperationalError as e:
+        raise Refusal(f"{db_path}: {e}; nothing was written") from e
     return result
+
+
+def record_scan(
+    con: sqlite3.Connection,
+    ctx: Context,
+    result: ScanResult,
+    exclude: frozenset[Path] | None,
+) -> None:
+    """Write what the inventory records about the scan itself; exclude are the folders
+    to save for later scans, None to keep those saved."""
+    if int(get_meta(con, "format") or FORMAT) < 2:
+        Writer(con, ctx.today).refresh_all()
+    set_meta(con, "source", str(ctx.source))
+    set_meta(con, "format", str(FORMAT))
+    if exclude is not None:
+        set_exclude(con, exclude)
+    if not result.only:
+        set_meta(con, "scanned", result.started.isoformat(timespec="seconds"))
 
 
 def scan_into(
@@ -372,6 +383,11 @@ def scan_into(
     if not albums:
         what = "nothing below these folders is recorded yet" if only else "empty database"
         log.info("%s: every file gets read, which takes a while", what)
+    if any(t.outdated for t in recorded):
+        log.info(
+            "inventory written by an older threnody: its files get read once more, "
+            "which takes a while"
+        )
     by_path = {t.path: t for t in recorded}
     scans = scan_all(ctx, discovery.folders, by_path, moves, jobs)
     result = assemble(scans, discovery.unreadable, recorded, albums, unseen)
@@ -379,8 +395,27 @@ def scan_into(
     for album in result:
         report(album)
         writer.apply(album)
+    writer.finish()
     prune_unused(con)
+    if text := ignored(discovery):
+        log.info("not recorded: %s", text)
     return ScanResult(result, started, only)
+
+
+def ignored(found: Discovery) -> str:
+    """What the search saw but does not record, for the user to judge."""
+    parts = []
+    if found.loose:
+        parts.append(f"{files_count(found.loose)} outside any folder")
+    if found.other:
+        suffixes = ", ".join(sorted(found.other))
+        parts.append(
+            f"{files_count(found.other.total())} of formats threnody does not read "
+            f"({suffixes})"
+        )
+    if found.links:
+        parts.append(f"links to folders ({folders(found.links)})")
+    return "; ".join(parts)
 
 
 def in_scope(folder: str, only: frozenset[Path]) -> bool:
@@ -389,6 +424,10 @@ def in_scope(folder: str, only: frozenset[Path]) -> bool:
 
 def albums_count(n: int) -> str:
     return f"{n:,} album" if n == 1 else f"{n:,} albums"
+
+
+def files_count(n: int) -> str:
+    return f"{n:,} audio file" if n == 1 else f"{n:,} audio files"
 
 
 def folders_count(n: int) -> str:

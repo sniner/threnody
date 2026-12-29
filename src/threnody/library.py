@@ -1,6 +1,9 @@
 """Finding album folders and reading what their names say."""
 
+import logging
 import re
+import unicodedata
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,6 +11,12 @@ from pathlib import Path
 # Suffixes of files whose tags threnody can read (Vorbis comments, MP4 atoms, ID3).
 AUDIO_SUFFIXES = frozenset(
     {".flac", ".m4a", ".mp3", ".dsf", ".dff", ".ogg", ".opus", ".wav", ".aif", ".aiff"}
+)
+
+# Suffixes of music and audio books that are not read.
+OTHER_SUFFIXES = frozenset(
+    {".aac", ".ac3", ".ape", ".dts", ".m4b", ".mka", ".mpc", ".oga", ".ra", ".tak"}
+    | {".tta", ".wma", ".wv"}
 )
 
 # NAS housekeeping folders (Synology, QNAP) that are not part of any album.
@@ -18,6 +27,14 @@ MUSICBRAINZ_RE = re.compile(r"\s*\{musicbrainz-([0-9a-f-]{36})\}")
 YEAR_RE = re.compile(r"\s*\((\d{4})(?:-\d\d){0,2}\)")
 LEADING_YEAR_RE = re.compile(r"^(\d{4}) - ")
 DISC_RE = re.compile(r"(?:CD|Disc|Disk) ?\d+", re.IGNORECASE)
+
+SUFFIX_RE = re.compile(r"\.\w{1,5}$")
+
+log = logging.getLogger(__name__)
+
+
+class LibraryError(Exception):
+    """A folder cannot be used; the message names it and says why."""
 
 
 def is_skipped(name: str) -> bool:
@@ -38,6 +55,28 @@ class Discovery:
     folders: dict[Path, list[str]] = field(default_factory=dict)
     # Folders that could not be read, relative to the root, with the reason.
     unreadable: dict[Path, str] = field(default_factory=dict)
+    # What was seen but is not in folders: the number of audio files directly in the
+    # root, the number of files by suffix that are music in another format, and the
+    # links to folders.
+    loose: int = 0
+    other: Counter[str] = field(default_factory=Counter)
+    links: list[Path] = field(default_factory=list)
+
+    def note_ignored(self, root: Path, folder: Path, filenames: list[str]) -> None:
+        """Count what is left out in folder, given relative to root.
+
+        walk lists a link to a folder among the files. Finding out which name is a
+        link takes a stat, so only names without a file suffix are looked at.
+        """
+        for name in filenames:
+            if is_skipped(name):
+                continue
+            if not SUFFIX_RE.search(name):
+                path = root / folder / name
+                if path.is_symlink() and path.is_dir():
+                    self.links.append(folder / name)
+            elif (suffix := Path(name).suffix.lower()) in OTHER_SUFFIXES:
+                self.other[suffix] += 1
 
 
 def find_audio_folders(
@@ -65,14 +104,111 @@ def find_audio_folders(
     for start in sorted(only) or [Path()]:
         for folder, dirnames, filenames in (root / start).walk(on_error=on_error):
             rel = folder.relative_to(root)
+            if any(not is_text(n) for n in [*dirnames, *filenames] if not is_skipped(n)):
+                found.unreadable[rel] = "a name in it is not valid UTF-8, rename it"
+                dirnames.clear()
+                continue
             dirnames[:] = sorted(
                 d for d in dirnames if not is_skipped(d) and rel / d not in exclude
             )
             audio = sorted(f for f in filenames if not is_skipped(f) and is_audio(f))
-            if audio and folder != root:
+            found.note_ignored(root, rel, filenames)
+            if folder == root:
+                found.loose = len(audio)
+            elif audio:
                 found.folders[rel] = audio
     found.folders = dict(sorted(found.folders.items()))
     return found
+
+
+def is_text(name: str) -> bool:
+    """Whether name can be encoded. On Linux a file name is a string of bytes, and
+    one that is not UTF-8 is listed with surrogates."""
+    return name.isascii() or not any("\ud800" <= c <= "\udfff" for c in name)
+
+
+def nfc(name: str) -> str:
+    return unicodedata.normalize("NFC", name)
+
+
+def listed_folder(root: Path, folder: Path) -> Path:
+    """Return folder relative to root, named as the file system lists it.
+
+    folder is relative to root or an absolute path inside it. A file system may open
+    a name in another case or Unicode form than it lists, and a search or the
+    inventory would take the two for different folders. Raises LibraryError if there
+    is no such folder.
+    """
+    if folder.is_absolute():
+        if not folder.is_relative_to(root):
+            raise LibraryError(f"{folder}: not a folder of {root}")
+        folder = folder.relative_to(root)
+    if ".." in folder.parts:
+        raise LibraryError(f"{folder}: name the folder without '..'")
+    found = Path()
+    for part in folder.parts:
+        try:
+            name = listed_name(root / found, part)
+        except OSError as e:
+            raise LibraryError(f"{folder}: cannot read it ({e.strerror or e})") from e
+        if name is None:
+            raise LibraryError(f"{folder}: no such folder in {root}")
+        found /= name
+    if not (root / found).is_dir():
+        raise LibraryError(f"{folder}: not a folder")
+    return found
+
+
+def listed_name(parent: Path, name: str) -> str | None:
+    names = [p.name for p in parent.iterdir()]
+    if name in names:
+        return name
+    if same := [n for n in names if nfc(n) == nfc(name)]:
+        return same[0]
+    typed = parent / name
+    if not typed.exists():
+        return None
+    alike = [n for n in names if nfc(n).casefold() == nfc(name).casefold()]
+    return next((n for n in alike if typed.samefile(parent / n)), None)
+
+
+def resolve_only(
+    root: Path, only: Iterable[Path], exclude: Iterable[Path] = ()
+) -> frozenset[Path]:
+    """Return the folders a search is to be limited to, for find_audio_folders.
+
+    The folders in only are relative to root or absolute paths inside it; the result
+    is relative to root and named as listed. A folder that may be a disc of an album
+    is widened to the folder above it, so the other discs are found as well. exclude
+    has folders as listed_folder returns them.
+
+    Raises LibraryError for a folder that does not exist, is excluded or is root
+    itself.
+    """
+    exclude = sorted(exclude)
+    result = set()
+    for folder in sorted(only):
+        rel = listed_folder(root, folder)
+        if rel == Path():
+            raise LibraryError(f"{folder}: this is the whole library")
+        if skipped := next((x for x in exclude if rel.is_relative_to(x)), None):
+            raise LibraryError(f"{rel}: inside {skipped}, which is excluded")
+        if len(rel.parts) > 2 and may_be_disc(root, rel):
+            log.info(
+                "%s: taking %s as a whole, its folders may be the discs of one album",
+                rel,
+                rel.parent,
+            )
+            rel = rel.parent
+        result.add(rel)
+    return frozenset(result)
+
+
+def may_be_disc(root: Path, rel: Path) -> bool:
+    try:
+        return holds_audio(root / rel) and not holds_audio(root / rel.parent)
+    except OSError as e:
+        raise LibraryError(f"{rel}: cannot read it ({e.strerror or e})") from e
 
 
 @dataclass(frozen=True)

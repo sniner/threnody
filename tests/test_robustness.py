@@ -1,0 +1,257 @@
+"""Folder names as typed, damaged files, unusable databases, interrupted scans."""
+
+import functools
+import logging
+import os
+import signal
+import sqlite3
+import struct
+import threading
+import time
+import unicodedata
+from pathlib import Path
+
+import mutagen.id3
+import mutagen.mp4
+import pytest
+from helpers import fake_read, query, write
+from mutagen._vorbis import VCommentDict
+
+import threnody
+from threnody.cli import main
+from threnody.library import LibraryError, find_audio_folders, listed_folder, resolve_only
+from threnody.scan import Refusal, scan
+from threnody.tags import AudioFile, TagError, read_audio, tags_of
+
+HARVEST = Path("Neil Young/Harvest (1972)")
+
+
+@pytest.fixture
+def src(tmp_path: Path) -> Path:
+    write(tmp_path / "music" / HARVEST / "01 Out.flac")
+    write(tmp_path / "music" / "Incoming/Demo/01 New.flac")
+    return tmp_path / "music"
+
+
+def albums(db: Path) -> list[str]:
+    return [f for (f,) in query(db, "SELECT folder FROM album ORDER BY folder")]
+
+
+def test_public_interface() -> None:
+    assert all(hasattr(threnody, name) for name in threnody.__all__)
+    assert (Path(threnody.__file__).parent / "py.typed").is_file()
+
+
+def test_only_finds_the_folder_in_another_unicode_form(tmp_path: Path) -> None:
+    listed = unicodedata.normalize("NFD", "Björk")
+    typed = unicodedata.normalize("NFC", "Björk")
+    src, db = tmp_path / "music", tmp_path / "x.db"
+    write(src / listed / "Debut (1993)" / "01 A.flac")
+    scan(src, db, read=fake_read)
+    result = scan(None, db, read=fake_read, only=frozenset({Path(typed)}))
+    assert [a.status for a in result.albums] == ["unchanged"]
+    assert len(albums(db)) == 1
+    result = scan(None, db, read=fake_read, exclude=frozenset({Path(typed)}))
+    assert result.albums == []
+
+
+def test_folder_in_another_case(src: Path, tmp_path: Path) -> None:
+    typed = Path("neil young")
+    if not (src / typed).exists():
+        with pytest.raises(LibraryError, match="no such folder"):
+            listed_folder(src, typed)
+        return
+    db = tmp_path / "x.db"
+    scan(src, db, read=fake_read)
+    scan(None, db, read=fake_read, only=frozenset({typed}))
+    assert albums(db) == ["Incoming/Demo", HARVEST.as_posix()]
+
+
+def test_folders_outside_the_library_are_refused(src: Path) -> None:
+    write(src.parent / "other/X/01 Z.flac")
+    with pytest.raises(LibraryError, match=r"without '\.\.'"):
+        resolve_only(src, [Path("../other")])
+    with pytest.raises(LibraryError, match="not a folder of"):
+        resolve_only(src, [src.parent / "other"])
+    with pytest.raises(LibraryError, match="the whole library"):
+        resolve_only(src, [src])
+
+
+def test_absolute_exclude(src: Path, tmp_path: Path) -> None:
+    db = tmp_path / "x.db"
+    scan(src, db, read=fake_read, exclude=frozenset({src / "Incoming"}))
+    assert albums(db) == [HARVEST.as_posix()]
+    assert query(db, "SELECT value FROM meta WHERE key = 'exclude'") == [
+        ('["Incoming"]',)
+    ]
+
+
+def test_relative_source_is_saved_absolute(
+    src: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    scan(Path("music"), tmp_path / "x.db", read=fake_read)
+    monkeypatch.chdir(src)
+    result = scan(None, tmp_path / "x.db", read=fake_read)
+    assert {a.status for a in result.albums} == {"unchanged"}
+
+
+def test_refused_first_scan_creates_no_database(src: Path, tmp_path: Path) -> None:
+    db = tmp_path / "x.db"
+    with pytest.raises(Refusal):
+        scan(tmp_path / "nowhere", db)
+    with pytest.raises(Refusal):
+        scan(src, db, only=frozenset({Path("Nope")}))
+    assert not db.exists()
+
+
+def test_unusable_databases(src: Path, tmp_path: Path) -> None:
+    db = tmp_path / "x.db"
+    with pytest.raises(Refusal, match="unable to open"):
+        scan(src, tmp_path, read=fake_read)
+    scan(src, db, read=fake_read)
+    write(src / "New/Album/01 A.flac")
+    db.chmod(0o444)
+    if not os.access(db, os.W_OK):
+        with pytest.raises(Refusal, match="readonly.*nothing was written"):
+            scan(None, db, read=fake_read)
+    result = scan(None, db, read=fake_read, dry_run=True)
+    assert [a.folder for a in result.having("new")] == ["New/Album"]
+    db.chmod(0o644)
+    assert "New/Album" not in albums(db)
+
+
+def test_locked_database_is_noticed_before_reading(
+    src: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "x.db"
+    scan(src, db, read=fake_read)
+    write(src / "New/Album/01 A.flac")
+    connect = sqlite3.connect
+    other = connect(db, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    monkeypatch.setattr(sqlite3, "connect", lambda p: connect(p, timeout=0.05))
+    reads: list[Path] = []
+
+    def read(path: Path) -> AudioFile:
+        reads.append(path)
+        return fake_read(path)
+
+    with pytest.raises(Refusal, match="locked; nothing was written"):
+        scan(None, db, read=read)
+    other.close()
+    assert reads == []
+
+
+def test_values_of_tags() -> None:
+    comments = VCommentDict()
+    comments["title"] = ["I. Moderato; Allegro"]
+    comments["album"] = ["Songs; Dances"]
+    comments["album artist"] = ["One; Two"]
+    comments["year"] = ["1972"]
+    comments["tracknumber"] = ["20240101202401012024"]
+    tags = tags_of(comments)
+    assert (tags.title, tags.album) == ("I. Moderato; Allegro", "Songs; Dances")
+    assert tags.credits == [("album_artist", "One"), ("album_artist", "Two")]
+    assert (tags.date, tags.number) == ("1972", None)
+    comments["albumartist"] = ["Three"]
+    comments["date"] = ["1971"]
+    assert tags_of(comments).credits == [("album_artist", "Three")]
+    assert tags_of(comments).date == "1971"
+
+    atoms = mutagen.mp4.MP4Tags()
+    atoms["----:com.apple.iTunes:ALBUM ARTIST"] = [b"One"]
+    assert tags_of(atoms).credits == [("album_artist", "One")]
+    frames = mutagen.id3.ID3()
+    frames.add(mutagen.id3.TXXX(encoding=3, desc="ALBUM ARTIST", text=["One"]))
+    frames.add(mutagen.id3.TIT2(encoding=3, text=["x\udcff"]))
+    assert tags_of(frames).credits == [("album_artist", "One")]
+    assert tags_of(frames).title == "x?"
+
+
+def dsf(channels: int = 2, rate: int = 2822400, offset: int = 0) -> bytes:
+    data = b"\x55" * 8192
+    size = 28 + 52 + 12 + len(data)
+    fmt = (52, 1, 0, 2, channels, rate, 1, 32768, 4096, 0)
+    return (
+        b"DSD "
+        + struct.pack("<QQQ", 28, size, offset)
+        + b"fmt "
+        + struct.pack("<QIIIIIIQII", *fmt)
+        + b"data"
+        + struct.pack("<Q", 12 + len(data))
+        + data
+    )
+
+
+def test_damaged_files_do_not_end_the_scan(src: Path, tmp_path: Path) -> None:
+    good = write(src / "A/B/01 good.dsf", dsf())
+    assert read_audio(good).stream.format == "dsd"
+    # mutagen raises ZeroDivisionError and ValueError for these.
+    zero = write(src / "A/B/02 zero.dsf", dsf(rate=0))
+    far = write(src / "A/B/03 far.DSF", dsf(offset=2**64 - 1))
+    for path in (zero, far):
+        with pytest.raises(TagError, match="damaged"):
+            read_audio(path)
+    db = tmp_path / "x.db"
+    result = scan(src, db, exclude=frozenset({Path("Incoming"), Path("Neil Young")}))
+    assert len(result.errors[0].errors) == 2
+    assert query(db, "SELECT format, error IS NULL FROM track ORDER BY file") == [
+        ("dsd", 1),
+        ("dsf", 0),
+        ("dsf", 0),
+    ]
+
+
+def test_folder_with_a_name_that_is_not_utf8(src: Path) -> None:
+    try:
+        write(src / "A/B" / os.fsdecode(b"01 \xff.flac"))
+    except OSError:
+        pytest.skip("this file system only takes UTF-8 names")
+    found = find_audio_folders(src)
+    assert "UTF-8" in found.unreadable[Path("A/B")]
+    assert HARVEST in found.folders
+
+
+def test_what_is_not_recorded_is_mentioned(
+    src: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    write(src / "00 Loose.flac")
+    write(src / "A/B/01 A.wv")
+    write(src / "A/B/02 B.WV")
+    write(src / "A/B/cover.jpg")
+    write(tmp_path / "ext/01 L.flac")
+    (src / "A/Linked").symlink_to(tmp_path / "ext")
+    with caplog.at_level(logging.INFO):
+        scan(src, tmp_path / "x.db", read=fake_read)
+    assert caplog.messages[-1] == (
+        "not recorded: 1 audio file outside any folder; 2 audio files of formats "
+        "threnody does not read (.wv); links to folders (A/Linked)"
+    )
+
+
+def test_interrupted_scan_stops_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    for n in range(100):
+        write(tmp_path / "music" / f"A/B{n}" / "01 A.flac")
+    reads: list[Path] = []
+
+    def slow(path: Path) -> AudioFile:
+        reads.append(path)
+        time.sleep(0.05)
+        return fake_read(path)
+
+    monkeypatch.setattr("threnody.cli.scan", functools.partial(scan, read=slow))
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT))
+    timer.start()
+    try:
+        db = str(tmp_path / "x.db")
+        assert main(["--db", db, "scan", str(tmp_path / "music")]) == 130
+    finally:
+        timer.cancel()
+        signal.signal(signal.SIGINT, previous)
+    assert len(reads) < 60
+    assert caplog.messages[-1] == "interrupted, nothing was written"
+    assert albums(tmp_path / "x.db") == []

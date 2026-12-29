@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from .changes import AlbumScan, FileScan
-from .db import Names
+from .db import READER, Names
 from .library import parse_path
 
 YEAR_RE = re.compile(r"\d{4}")
@@ -14,6 +14,10 @@ YEAR_RE = re.compile(r"\d{4}")
 def year_of(date: str | None) -> int | None:
     m = YEAR_RE.search(date or "")
     return int(m.group()) if m else None
+
+
+def suffix_of(file: str) -> str:
+    return Path(file).suffix.lstrip(".").lower()
 
 
 def track_row(album_id: int, f: FileScan) -> dict[str, object]:
@@ -25,9 +29,10 @@ def track_row(album_id: int, f: FileScan) -> dict[str, object]:
         "file": f.file,
         "size": f.size,
         "mtime_ns": f.mtime_ns,
-        "format": audio.stream.format if audio else Path(f.file).suffix.lstrip("."),
+        "format": audio.stream.format if audio else suffix_of(f.file),
         "lossless": int(audio.stream.lossless) if audio else 0,
         "error": f.error,
+        "reader": READER,
     }
     if audio:
         s, t = audio.stream, audio.tags
@@ -57,11 +62,13 @@ class Writer:
         self.today = today
         self.artists = Names(con, "artist")
         self.genres = Names(con, "genre")
+        # Albums to be updated by finish, with whether they count as changed.
+        self.touched: dict[str, bool] = {}
 
     def apply(self, scan: AlbumScan) -> None:
         """Apply one album scan; the albums found have to come before the merged
-        ones, whose tracks they take over."""
-        if scan.status in ("unchanged", "error"):
+        ones, whose tracks they take over. Call finish after the last one."""
+        if scan.status == "error" or (scan.status == "unchanged" and not scan.reread):
             return
         if scan.status == "gone":
             self.con.execute("DELETE FROM album WHERE folder = ?", (scan.folder,))
@@ -93,7 +100,14 @@ class Writer:
                     "UPDATE track SET album_id = ?, file = ? WHERE id = ?",
                     (album_id, f.file, f.recorded.id),
                 )
-        self.update_album(album_id, scan.folder)
+        self.touched[scan.folder] = scan.status != "unchanged"
+
+    def finish(self) -> None:
+        """Set title, year and the like of the albums applied. An album may lose
+        tracks to one applied after it, so this has to wait for the last one."""
+        for folder, changed in self.touched.items():
+            self.update_album(self.album_id(folder), folder, touch=changed)
+        self.touched.clear()
 
     def remove_if_empty(self, folder: str) -> None:
         """Remove an album whose tracks went to other albums; one that still has
@@ -105,7 +119,7 @@ class Writer:
             "SELECT COUNT(*) FROM track WHERE album_id = ?", (row[0],)
         )
         if left.fetchone()[0]:
-            self.update_album(int(row[0]), folder)
+            self.touched[folder] = True
         else:
             self.con.execute("DELETE FROM album WHERE id = ?", (row[0],))
 
@@ -185,7 +199,7 @@ class Writer:
                 year_of(date) or info.year,
                 year_of(self.majority(album_id, "original_date")),
                 date,
-                info.musicbrainz_id or self.majority(album_id, "musicbrainz_album_id"),
+                self.majority(album_id, "musicbrainz_album_id") or info.musicbrainz_id,
                 self.today if touch else None,
                 album_id,
             ),

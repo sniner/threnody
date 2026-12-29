@@ -1,12 +1,15 @@
 # threnody
 
-> [!NOTE]
-> This is a private tool and does not get the same polish as my other projects.
-> You are welcome to use it, but it is written for my own requirements first.
+threnody is primarily a part of [cortege](https://github.com/sniner/cortege), a
+radio station for your own music library. cortege uses it to find the albums in
+the library and to read the tags of the audio files.
 
-Keeps an inventory of a music library in a SQLite database: every album with
-its tracks, genres, credited names and the format, bit rate and sample rate of
-every file. The database is meant to be queried, by hand or by a script, for
+It can also be used on its own, to build a database of your music collection. You
+do not need cortege for that, and this README describes this use.
+
+threnody keeps an inventory of a music library in a SQLite database: every
+album with its tracks, genres, credited names and the format, bit rate and
+sample rate of every file. The database is meant to be queried, by hand or by a script, for
 questions the library itself cannot answer: which genres and decades are well
 covered and which are not, which composers and performers are there, how much
 of the library is lossless.
@@ -14,7 +17,7 @@ of the library is lossless.
 ## Installation
 
 ```
-uv tool install /path/to/threnody
+uv tool install threnody
 ```
 
 threnody needs Python 3.12 or later and runs on Linux and macOS.
@@ -34,12 +37,14 @@ threnody [--db FILE] find WORD...
 - `-j N`, `--jobs N`: albums read in parallel (default 4)
 - `-x DIR`, `--exclude DIR`: skip this folder of SOURCE, given relative to it;
   may be repeated (see [Settings](#settings))
-- `--only DIR`: scan only this folder of SOURCE, given relative to it (an
-  absolute path inside SOURCE works as well); may be repeated. Albums outside
-  these folders stay as they are recorded. A folder that may be one disc of an
-  album is widened to the folder above it, so the other discs are seen.
+- `--only DIR`: scan only this folder of SOURCE, given relative to it; may be
+  repeated. Albums outside these folders stay as they are recorded. A folder
+  that may be one disc of an album is widened to the folder above it, so the
+  other discs are seen.
 - `--allow-missing`: accept any number of albums that are gone from SOURCE
 - `-v` logs every file read, `-q` only problems
+
+DIR can also be an absolute path inside SOURCE.
 
 SOURCE is only read, never written to. Example:
 
@@ -49,7 +54,8 @@ threnody --db ~/music.db scan --only "Neil Young"
 ```
 
 Exit code 0 means everything was recorded, 1 that some files or folders could
-not be read (listed as warnings), 2 that the scan did not start.
+not be read (listed as warnings), 2 that the scan was not possible, 130 that it
+was interrupted. After 2 and 130 the inventory is as it was before.
 
 On a terminal, a scan reports every 10 seconds how many albums it has checked.
 When its output goes to a file or a pipe, these lines are left out.
@@ -98,8 +104,8 @@ Artist/Album (1990) [ripped]/CD 1/            one album, Album (1990)
 Artist/Album (1990) [ripped]/CD 2/
 Artist/Anthology/Anthology – Disc 01/         one album if the tags agree
 Artist/Anthology/Anthology – Disc 02/         on the album name
-Artist/Box [found]/First Album (1970)/        two albums
-Artist/Box [found]/Second Album (1971)/
+Artist/Box [vinyl]/First Album (1970)/        two albums
+Artist/Box [vinyl]/Second Album (1971)/
 ```
 
 A folder with audio files and subfolders with more of them gives one album for
@@ -111,7 +117,10 @@ files classical albums under the composer and compilations under `Various`
 loses nothing.
 
 Audio files are those with the suffix `.flac`, `.m4a`, `.mp3`, `.dsf`, `.dff`,
-`.ogg`, `.opus`, `.wav`, `.aif` or `.aiff`. Hidden files, NAS housekeeping
+`.ogg`, `.opus`, `.wav`, `.aif` or `.aiff`. The scan mentions how many files it saw
+of other music formats, such as `.wv` or `.ape`, and does not record them. The same
+goes for audio files directly in SOURCE, which belong to no album, and for links to
+folders, which it does not follow. Hidden files, NAS housekeeping
 folders (`@eaDir`, `#recycle`, ...) and the folders given with `--exclude` are
 skipped.
 
@@ -127,7 +136,8 @@ skipped.
 | `meta` | format version, SOURCE, excluded folders, time of the last full scan (without `--only`) |
 
 `track.format` is one of `flac`, `alac`, `aac`, `mp3`, `dsd`, `vorbis`,
-`opus`, `wav` and `aiff`, always in lower case.
+`opus`, `wav` and `aiff`. For a file that could not be read it is the suffix of the
+file, and `track.error` says what was wrong.
 
 Folder and file names are stored as the file system lists them. A share
 mounted on macOS lists `é` as `e` followed by a combining accent, so a name
@@ -141,8 +151,8 @@ year is the first four digits of the date, `original_year` those of the
 `originaldate` tag where there is one.
 
 Nothing is interpreted. "Ludwig van Beethoven; Alfred Brendel" in an artist tag
-gives two `artist` credits, not a composer and a performer; `Various` as a
-folder artist stays `Various`. If the tags are improved later, a scan picks the
+gives two `artist` credits, not a composer and a performer. Only names and genres are
+split at a semicolon, titles are not. `Various` as a folder artist stays `Various`. If the tags are improved later, a scan picks the
 change up.
 
 Views for the usual questions:
@@ -177,8 +187,8 @@ names occur in more than one gone or new folder, those folders count as gone
 and new. Likewise, when disc folders become one album or one album becomes
 several, the tracks move to the new albums and only changed files are read.
 
-A scan into an inventory written by an older threnody also sets the markers of
-every album again, without reading any file.
+After an update of threnody a scan may read all files once more, if the new version
+takes more from the tags. It says so, and does not count the albums as changed.
 
 If more than 5% of the recorded albums (at least 3) are gone at once, the scan
 stops before writing anything. That is usually an unmounted or incomplete share.
@@ -189,10 +199,35 @@ removed on purpose.
 A file whose tags cannot be read is still recorded with its name, size and
 suffix, the scan reports it as a warning, and every later scan tries it again.
 
+## Use in Python
+
+The part of threnody that cortege uses is a library: it finds the albums and reads
+the tags, without a database.
+
+```python
+from pathlib import Path
+
+from threnody import TagError, find_audio_folders, read_audio
+
+library = Path("/mnt/nas/music")
+for folder, names in find_audio_folders(library).folders.items():
+    for name in names:
+        try:
+            audio = read_audio(library / folder / name)
+        except TagError as e:
+            print(f"{folder / name}: {e}")
+        else:
+            print(audio.tags.title, audio.stream.format)
+```
+
+The public interface is what `threnody.__all__` lists. Everything else may change
+with any version.
+
 ## Development
 
 ```
 uv sync
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
+uv run basedpyright
 ```

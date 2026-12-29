@@ -135,6 +135,9 @@ def run_scan(args: argparse.Namespace) -> int:
     except Refusal as e:
         log.error("%s", e)
         return 2
+    except KeyboardInterrupt:
+        log.error("interrupted, nothing was written")
+        return 130
     if args.dry_run:
         print(f"dry run, nothing written: {verdict(result)}")
     else:

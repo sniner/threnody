@@ -5,6 +5,7 @@ from pathlib import Path
 import mutagen.id3
 import mutagen.mp4
 import pytest
+from helpers import fake_read, query, write
 from mutagen._vorbis import VCommentDict
 
 from threnody.cli import main
@@ -18,7 +19,7 @@ from threnody.library import (
 )
 from threnody.lookup import find
 from threnody.scan import Refusal, scan, verdict
-from threnody.tags import AudioFile, Stream, TagError, Tags, tags_of
+from threnody.tags import AudioFile, tags_of
 
 ALBUM = Path(
     "Johann Sebastian Bach/Johann Sebastian Bach – Brandenburgische Konzerte (1982) [ripped] [owned]"
@@ -27,35 +28,6 @@ DISC = Path(
     "Bush/Bush – The Science of Things/Bush - The Science of Things – Disc 2 (1999) [found]"
 )
 VARIOUS = Path("Various/Forum West (1967) [ripped]")
-
-
-def write(path: Path, data: bytes = b"x") -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    return path
-
-
-def fake_read(path: Path) -> AudioFile:
-    """Tags derived from the file name: "<n> <title>.<suffix>" with the album
-    folder's name as album; a file holding "bad" cannot be read."""
-    if path.read_bytes() == b"bad":
-        raise TagError("broken")
-    number, _, title = path.stem.partition(" ")
-    folder = parse_folder(path.parent.name)
-    fmt = "flac" if path.suffix == ".flac" else "mp3"
-    return AudioFile(
-        Stream(fmt, 200.0, 900_000, 44100, 2, 16 if fmt == "flac" else None),
-        Tags(
-            title=title,
-            album=folder.title,
-            date=str(folder.year) if folder.year else None,
-            number=int(number),
-            genres=["Classical"] if "Bach" in str(path) else ["Rock", "Live"],
-            credits=[("artist", path.parts[-3]), ("composer", "J. S. Bach")]
-            if "Bach" in str(path)
-            else [("artist", path.parts[-3])],
-        ),
-    )
 
 
 @pytest.fixture
@@ -74,14 +46,6 @@ def library(tmp_path: Path) -> Path:
 
 def run(src: Path | None, db: Path, **kwargs: object):
     return scan(src, db, read=fake_read, jobs=2, **kwargs)  # type: ignore[arg-type]
-
-
-def query(db: Path, sql: str) -> list[tuple]:
-    con = sqlite3.connect(db)
-    try:
-        return [tuple(r) for r in con.execute(sql)]
-    finally:
-        con.close()
 
 
 def test_find_audio_folders(library: Path) -> None:
@@ -328,7 +292,7 @@ def test_refusals(library: Path, tmp_path: Path) -> None:
     with pytest.raises(Refusal, match="its directory does not exist"):
         run(library, tmp_path / "no" / "music.db")
     (tmp_path / "text.db").write_text("not a database")
-    with pytest.raises(Refusal, match="not a threnody database"):
+    with pytest.raises(Refusal, match="cannot use it as a threnody database"):
         run(library, tmp_path / "text.db")
 
 
@@ -401,9 +365,9 @@ def test_only_refusals(library: Path, tmp_path: Path) -> None:
     run(library, db, exclude=frozenset({Path("Incoming")}))
     with pytest.raises(Refusal, match="--only Nope: no such folder"):
         run(None, db, only=frozenset({Path("Nope")}))
-    with pytest.raises(Refusal, match="inside Incoming, which scans skip"):
+    with pytest.raises(Refusal, match="inside Incoming, which is excluded"):
         run(None, db, only=frozenset({Path("Incoming/New Band - Demo")}))
-    with pytest.raises(Refusal, match="not a folder of the source"):
+    with pytest.raises(Refusal, match="not a folder of"):
         run(None, db, only=frozenset({tmp_path}))
 
 
@@ -665,7 +629,7 @@ def test_old_database_format_is_upgraded(library: Path, tmp_path: Path) -> None:
     con.close()
     result = run(None, db)
     assert all(a.status == "unchanged" for a in result.albums)
-    assert query(db, "SELECT value FROM meta WHERE key = 'format'") == [("2",)]
+    assert query(db, "SELECT value FROM meta WHERE key = 'format'") == [("3",)]
     assert query(db, "SELECT markers FROM album_overview ORDER BY folder") == [
         ("found",),
         ("owned ripped",),

@@ -6,7 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # 2: an album may be made of disc folders, track.file is then "CD 1/01 x.flac".
-FORMAT = 2
+# 3: track.reader.
+FORMAT = 3
+
+# The version of what threnody takes from the tags. Tracks recorded with a lower one are
+# read again, so raise it when a change to tags.py gives other values for the same file.
+READER = 1
 
 SCHEMA = """
 CREATE TABLE meta (
@@ -39,7 +44,7 @@ CREATE TABLE album (
     scanned TEXT NOT NULL
 );
 
--- The [marker] tokens of the folder name: owned, ripped, accurate, found, hires...
+-- The [marker] tokens of the folder names: owned, ripped, accurate, found, hires...
 CREATE TABLE album_marker (
     album_id INTEGER NOT NULL REFERENCES album(id) ON DELETE CASCADE,
     marker TEXT NOT NULL,
@@ -67,6 +72,7 @@ CREATE TABLE track (
     original_date TEXT,
     musicbrainz_album_id TEXT,
     error TEXT,
+    reader INTEGER NOT NULL DEFAULT 0,
     UNIQUE (album_id, file)
 );
 
@@ -182,7 +188,10 @@ class DbError(Exception):
 def open_db(path: Path | None) -> sqlite3.Connection:
     """Open the inventory, creating the schema in a new file; None opens an empty
     inventory in memory."""
-    con = sqlite3.connect(":memory:" if path is None else path)
+    try:
+        con = sqlite3.connect(":memory:" if path is None else path)
+    except sqlite3.OperationalError as e:
+        raise DbError(f"{path}: {e}") from e
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     try:
@@ -193,9 +202,30 @@ def open_db(path: Path | None) -> sqlite3.Connection:
             con.commit()
             return con
     except sqlite3.DatabaseError as e:
-        raise DbError(f"{path}: not a threnody database ({e})") from e
+        con.close()
+        raise DbError(f"{path}: cannot use it as a threnody database ({e})") from e
     check_format(con, path)
     return con
+
+
+def open_copy(path: Path) -> sqlite3.Connection:
+    """Open a copy of an existing inventory in memory, for a dry run."""
+    con = sqlite3.connect(":memory:")
+    disk = open_readonly(path)
+    try:
+        disk.backup(con)
+    finally:
+        disk.close()
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    return con
+
+
+def upgrade(con: sqlite3.Connection) -> None:
+    """Bring the tables of an older format up to date, in the open transaction. The
+    caller sets meta.format once the scan has done the rest."""
+    if not any(row[1] == "reader" for row in con.execute("PRAGMA table_info(track)")):
+        con.execute("ALTER TABLE track ADD COLUMN reader INTEGER NOT NULL DEFAULT 0")
 
 
 def open_readonly(path: Path) -> sqlite3.Connection:
@@ -213,11 +243,11 @@ def check_format(con: sqlite3.Connection, path: Path | None) -> None:
     try:
         fmt = get_meta(con, "format")
     except sqlite3.DatabaseError as e:
-        raise DbError(f"{path}: not a threnody database ({e})") from e
+        raise DbError(f"{path}: cannot use it as a threnody database ({e})") from e
     if fmt is None or not fmt.isdigit():
         raise DbError(f"{path}: not a threnody database, choose another file")
     if int(fmt) > FORMAT:
-        raise DbError(f"{path}: written by a newer threnody, upgrade this script")
+        raise DbError(f"{path}: written by a newer threnody, upgrade threnody")
 
 
 def get_meta(con: sqlite3.Connection, key: str) -> str | None:
@@ -276,6 +306,8 @@ class RecordedTrack:
     mtime_ns: int
     album_tag: str | None
     musicbrainz_album_id: str | None
+    # Recorded by a threnody that took other values from the tags: read it again.
+    outdated: bool
 
     @property
     def path(self) -> str:
@@ -288,8 +320,9 @@ def recorded_tracks(con: sqlite3.Connection) -> list[RecordedTrack]:
         "SELECT t.id, al.folder, t.file, "
         "CASE WHEN t.error IS NULL THEN t.size ELSE -1 END, "
         "CASE WHEN t.error IS NULL THEN t.mtime_ns ELSE -1 END, "
-        "t.album_tag, t.musicbrainz_album_id "
-        "FROM track t JOIN album al ON al.id = t.album_id"
+        "t.album_tag, t.musicbrainz_album_id, t.reader < ? "
+        "FROM track t JOIN album al ON al.id = t.album_id",
+        (READER,),
     )
     return [RecordedTrack(*row) for row in rows]
 

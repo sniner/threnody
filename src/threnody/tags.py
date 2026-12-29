@@ -1,7 +1,8 @@
 """Reading tags and stream properties of an audio file with mutagen."""
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,9 +25,31 @@ LOSSLESS = frozenset({"flac", "alac", "dsd", "wav", "aiff"})
 # Roles a credit can have; the role is the tag the name came from.
 ROLES = ("artist", "album_artist", "composer", "performer", "conductor")
 
+# The largest integer SQLite can store.
+INT_MAX = 2**63 - 1
+
 
 class TagError(Exception):
     """An audio file could not be read."""
+
+
+@contextmanager
+def damage_as_tag_error() -> Iterator[None]:
+    """Turn whatever mutagen raises into TagError.
+
+    mutagen wraps the errors it expects, OSError among them, in MutagenError. On a
+    damaged file it also raises others: ValueError, IndexError, struct.error and
+    ZeroDivisionError were seen, some of them only when a property of the stream is
+    read.
+    """
+    try:
+        yield
+    except TagError:
+        raise
+    except mutagen.MutagenError as e:
+        raise TagError(str(e) or type(e).__name__) from e
+    except Exception as e:
+        raise TagError(f"the file is damaged ({type(e).__name__}: {e})") from e
 
 
 @dataclass
@@ -66,17 +89,24 @@ class AudioFile:
 Reader = Callable[[Path], AudioFile]
 
 
-def values(raw: Iterable[object]) -> list[str]:
-    """Split multi-valued tags; the library writes several values as one string
-    separated by semicolons as often as it writes them as separate values."""
+def texts(raw: Iterable[object]) -> list[str]:
+    """The values of a tag as text, with white space collapsed and without empty
+    values and duplicates."""
     out: list[str] = []
     for item in raw:
         text = item.decode("utf-8", "replace") if isinstance(item, bytes) else str(item)
-        for part in text.split(";"):
-            part = " ".join(part.split())
-            if part and part not in out:
-                out.append(part)
+        # A lone surrogate cannot be encoded, neither for SQLite nor for output.
+        text = text.encode("utf-8", "replace").decode("utf-8")
+        text = " ".join(text.split())
+        if text and text not in out:
+            out.append(text)
     return out
+
+
+def split(vals: Iterable[str]) -> list[str]:
+    """Split the values of a genre or name tag at semicolons, which many taggers
+    write instead of separate values. Not for titles: "Moderato; Allegro" is one."""
+    return texts(part for value in vals for part in value.split(";"))
 
 
 def first(vals: list[str]) -> str | None:
@@ -84,41 +114,39 @@ def first(vals: list[str]) -> str | None:
 
 
 def number(vals: list[str]) -> int | None:
-    """Return the number before a slash ("3/12") or in a tuple, if there is one."""
+    """Return the number before a slash ("3/12"), if there is one. More than nine
+    digits are not a track number."""
     if not vals:
         return None
-    m = re.match(r"\s*\(?(\d+)", vals[0])
+    m = re.match(r"\s*\(?(\d{1,9})(?!\d)", vals[0])
     return int(m.group(1)) if m else None
 
 
 def add_credits(tags: Tags, role: str, names: list[str]) -> None:
-    for name in names:
+    for name in split(names):
         if (role, name) not in tags.credits:
             tags.credits.append((role, name))
 
 
 def vorbis_tags(comments: VCommentDict) -> Tags:
     def get(key: str) -> list[str]:
-        return values(comments.get(key) or [])
+        return texts(comments.get(key) or [])
 
     tags = Tags(
         title=first(get("title")),
         album=first(get("album")),
-        date=first(get("date")),
-        original_date=first(get("originaldate") or get("originalyear")),
+        date=first(split(get("date") or get("year"))),
+        original_date=first(split(get("originaldate") or get("originalyear"))),
         number=number(get("tracknumber")),
         disc=number(get("discnumber")),
-        musicbrainz_album_id=first(get("musicbrainz_albumid")),
-        genres=get("genre"),
+        musicbrainz_album_id=first(split(get("musicbrainz_albumid"))),
+        genres=split(get("genre")),
     )
-    for role, key in (
-        ("artist", "artist"),
-        ("album_artist", "albumartist"),
-        ("composer", "composer"),
-        ("performer", "performer"),
-        ("conductor", "conductor"),
-    ):
-        add_credits(tags, role, get(key))
+    add_credits(tags, "artist", get("artist"))
+    add_credits(tags, "album_artist", get("albumartist") or get("album artist"))
+    add_credits(tags, "composer", get("composer"))
+    add_credits(tags, "performer", get("performer"))
+    add_credits(tags, "conductor", get("conductor"))
     return tags
 
 
@@ -128,23 +156,23 @@ def freeform_key(key: str) -> str:
 
 
 def mp4_tags(atoms: mutagen.mp4.MP4Tags) -> Tags:
-    freeform = {freeform_key(k): values(v) for k, v in atoms.items() if k[:4] == "----"}
+    freeform = {freeform_key(k): texts(v) for k, v in atoms.items() if k[:4] == "----"}
 
     def get(key: str) -> list[str]:
-        return values(atoms.get(key) or [])
+        return texts(atoms.get(key) or [])
 
     tags = Tags(
         title=first(get("\xa9nam")),
         album=first(get("\xa9alb")),
-        date=first(get("\xa9day")),
-        original_date=first(freeform.get("originaldate", [])),
+        date=first(split(get("\xa9day"))),
+        original_date=first(split(freeform.get("originaldate", []))),
         number=number([str(t[0]) for t in atoms.get("trkn") or []]),
         disc=number([str(t[0]) for t in atoms.get("disk") or []]),
-        musicbrainz_album_id=first(freeform.get("musicbrainzalbumid", [])),
-        genres=get("\xa9gen"),
+        musicbrainz_album_id=first(split(freeform.get("musicbrainzalbumid", []))),
+        genres=split(get("\xa9gen")),
     )
     add_credits(tags, "artist", get("\xa9ART"))
-    add_credits(tags, "album_artist", get("aART"))
+    add_credits(tags, "album_artist", get("aART") or freeform.get("albumartist", []))
     add_credits(tags, "composer", get("\xa9wrt"))
     add_credits(tags, "performer", freeform.get("performer", []))
     add_credits(tags, "conductor", freeform.get("conductor", []))
@@ -154,31 +182,34 @@ def mp4_tags(atoms: mutagen.mp4.MP4Tags) -> Tags:
 def id3_tags(frames: mutagen.id3.ID3) -> Tags:
     def get(key: str) -> list[str]:
         frame = frames.get(key)
-        return values(getattr(frame, "text", [])) if frame is not None else []
+        return texts(getattr(frame, "text", [])) if frame is not None else []
 
     genre = frames.get("TCON")
     tags = Tags(
         title=first(get("TIT2")),
         album=first(get("TALB")),
-        date=first(get("TDRC") or get("TYER")),
-        original_date=first(get("TDOR") or get("TXXX:ORIGINALDATE")),
+        date=first(split(get("TDRC") or get("TYER"))),
+        original_date=first(split(get("TDOR") or get("TXXX:ORIGINALDATE"))),
         number=number(get("TRCK")),
         disc=number(get("TPOS")),
-        musicbrainz_album_id=first(get("TXXX:MusicBrainz Album Id")),
-        genres=values(genre.genres) if genre is not None else [],
+        musicbrainz_album_id=first(split(get("TXXX:MusicBrainz Album Id"))),
+        genres=split(texts(genre.genres)) if genre is not None else [],
     )
     add_credits(tags, "artist", get("TPE1"))
-    add_credits(tags, "album_artist", get("TPE2"))
+    add_credits(tags, "album_artist", get("TPE2") or get("TXXX:ALBUM ARTIST"))
     add_credits(tags, "composer", get("TCOM"))
     add_credits(tags, "performer", get("TXXX:PERFORMER"))
     musicians = frames.get("TMCL")
     if musicians is not None:
-        add_credits(tags, "performer", values(name for _, name in musicians.people))
+        add_credits(tags, "performer", texts(name for _, name in musicians.people))
     add_credits(tags, "conductor", get("TPE3"))
     return tags
 
 
+@damage_as_tag_error()
 def tags_of(tags: object) -> Tags:
+    """Return what threnody records of the tags of a mutagen file (its attribute
+    tags). Raises TagError if they are damaged or of a kind it does not know."""
     if tags is None:
         return Tags()
     if isinstance(tags, VCommentDict):
@@ -210,13 +241,16 @@ def format_of(audio: mutagen.FileType) -> str:
     raise TagError(f"{type(audio).__name__} files are not supported")
 
 
+@damage_as_tag_error()
 def stream_of(audio: mutagen.FileType) -> Stream:
+    """Return the stream properties of a mutagen file. Raises TagError if they are
+    damaged or the format is not one threnody knows."""
     fmt = format_of(audio)
     info = audio.info
     if info is None:
         raise TagError("no stream information")
     depth = getattr(info, "bits_per_sample", None)
-    return Stream(
+    stream = Stream(
         format=fmt,
         duration=float(info.length),
         bitrate=int(getattr(info, "bitrate", 0) or 0),
@@ -225,18 +259,29 @@ def stream_of(audio: mutagen.FileType) -> Stream:
         # Lossy formats report a nominal depth that says nothing about the file.
         bit_depth=int(depth) if depth and fmt in LOSSLESS else None,
     )
+    if max(stream.bitrate, stream.sample_rate, stream.channels) > INT_MAX:
+        raise TagError("the stream information is damaged")
+    return stream
+
+
+@damage_as_tag_error()
+def open_audio(path: Path) -> mutagen.FileType:
+    """Return the mutagen object of an audio file, for callers that need more of it
+    than read_audio returns.
+
+    Raises TagError if the file cannot be opened or read or is not an audio file.
+    """
+    audio = mutagen.File(path)
+    if audio is None:
+        raise TagError("not an audio file mutagen can read")
+    return audio
 
 
 def read_audio(path: Path) -> AudioFile:
     """Return the stream properties and tags of an audio file.
 
-    Raises TagError if mutagen cannot read the file or does not know its format;
-    OSError is left to the caller.
+    Raises TagError if the file cannot be opened or read or is not of a format
+    threnody knows.
     """
-    try:
-        audio = mutagen.File(path)
-    except mutagen.MutagenError as e:
-        raise TagError(str(e) or type(e).__name__) from e
-    if audio is None:
-        raise TagError("not an audio file mutagen can read")
+    audio = open_audio(path)
     return AudioFile(stream_of(audio), tags_of(audio.tags))

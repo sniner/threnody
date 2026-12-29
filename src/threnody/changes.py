@@ -16,7 +16,8 @@ class FileScan:
     name: str
     size: int
     mtime_ns: int
-    status: str  # new, changed, unchanged
+    # new, changed, unchanged, or reread: the same file, recorded by an older threnody.
+    status: str
     # The track this file was recorded as, also when its folder was renamed since.
     recorded: RecordedTrack | None = None
     audio: AudioFile | None = None
@@ -69,6 +70,10 @@ class AlbumScan:
     renamed_from: str | None = None
     # For a new album: the recorded albums its files were part of.
     sources: list[str] = field(default_factory=list)
+
+    @property
+    def reread(self) -> bool:
+        return any(f.status == "reread" for f in self.files)
 
     def counts(self) -> str:
         c = Counter(f.status for f in self.files)
@@ -192,7 +197,7 @@ def set_status(
             moved
             or lost
             or album.gone
-            or any(f.status != "unchanged" for f in album.files)
+            or any(f.status in ("new", "changed") for f in album.files)
         ):
             album.status = "changed"
         return
