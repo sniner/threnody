@@ -2,7 +2,7 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com)
 
-## [Unreleased]
+## [0.3.0] - 2027-01-01
 
 ### Breaking changes
 
@@ -23,7 +23,7 @@ Format: [Keep a Changelog](https://keepachangelog.com)
 - **Names and paths** are stored in the Unicode form NFC. A library can now be scanned from macOS and
   Linux in turn without files being read again, and names with accents can be used in queries
 - **Artists and genres** whose names differ only in case are shown in the spelling that most tracks
-  have. Before, the one that was read first stayed for good, even if the tags were corrected
+  have. Before, the one that was read first was kept, even if the tags were corrected
 - **Tags that programs name freely**, such as `ORIGINALDATE` or `MUSICBRAINZ_ALBUMID`, are found in
   every spelling and in every format. MP3 files without the usual tag for the year get it from `YEAR`
 
@@ -35,7 +35,6 @@ Format: [Keep a Changelog](https://keepachangelog.com)
 - **MP4 files** without a track or disc number had the number 0
 - **Bit rate**: if it is not known, it is left empty. Before, it was 0 and became the lowest bit rate of
   the album
-
 - **`scan --only`** and `threnody.resolve_only`: with a folder such as `Album/CD 1`, when `Album` has
   audio files of its own, the scan ended with an error or recorded the files as part of `Album`. Such
   a folder is now widened to the folder above it, like the other disc folders

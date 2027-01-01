@@ -1,6 +1,6 @@
 [project]
 name = "threnody"
-version = "0.2.0"
+version = "0.3.0"
 description = "Inventory of a music library in a SQLite database"
 authors = [{ name = "Stefan Schönberger", email = "stefan@sniner.dev" }]
 requires-python = ">=3.12"
