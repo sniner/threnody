@@ -254,11 +254,13 @@ def test_what_is_not_recorded_is_mentioned(
     write(src / "A/B/cover.jpg")
     write(tmp_path / "ext/01 L.flac")
     (src / "A/Linked").symlink_to(tmp_path / "ext")
+    write(src / ".38 Special/Tour de Force/01 A.flac")
     with caplog.at_level(logging.INFO):
         scan(src, tmp_path / "x.db", read=fake_read)
     assert caplog.messages[-1] == (
         "not recorded: 1 audio file outside any folder; 2 audio files of formats "
-        "threnody does not read (.wv); links to folders (A/Linked)"
+        "threnody does not read (.wv); links to folders (A/Linked); hidden folders "
+        "with audio files (.38 Special)"
     )
 
 

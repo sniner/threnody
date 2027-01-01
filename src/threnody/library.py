@@ -28,11 +28,14 @@ class LibraryError(Exception):
     """A folder cannot be used; the message names it and says why."""
 
 
+def is_hidden(name: str) -> bool:
+    """Three dots are the beginning of a title: "...And Justice for All"."""
+    return name.startswith(".") and not name.startswith("...")
+
+
 def is_skipped(name: str) -> bool:
-    """Whether a file or folder is hidden or belongs to the NAS. Three dots are the
-    beginning of a title: "...And Justice for All"."""
-    hidden = name.startswith(".") and not name.startswith("...")
-    return hidden or name in SKIP_NAMES
+    """Whether a file or folder is hidden or belongs to the NAS."""
+    return is_hidden(name) or name in SKIP_NAMES
 
 
 def is_audio(name: str) -> bool:
@@ -43,6 +46,17 @@ def holds_audio(folder: Path) -> bool:
     return any(not is_skipped(p.name) and is_audio(p.name) for p in folder.iterdir())
 
 
+def has_album(folder: Path) -> bool:
+    """Whether there are audio files in folder or in the folders directly in it. Deeper
+    ones are left out, as a hidden folder may be a large one of some program."""
+    try:
+        return holds_audio(folder) or any(
+            holds_audio(p) for p in folder.iterdir() if p.is_dir()
+        )
+    except OSError:
+        return False
+
+
 @dataclass
 class Discovery:
     # Folder relative to the root -> names of the audio files directly in it, sorted.
@@ -50,11 +64,12 @@ class Discovery:
     # Folders that could not be read, relative to the root, with the reason.
     unreadable: dict[Path, str] = field(default_factory=dict)
     # What was seen but is not in folders: the number of audio files directly in the
-    # root, the number of files by suffix that are music in another format, and the
-    # links to folders.
+    # root, the number of files by suffix that are music in another format, the links to
+    # folders, and the hidden folders with audio files in them or directly below.
     loose: int = 0
     other: Counter[str] = field(default_factory=Counter)
     links: list[Path] = field(default_factory=list)
+    hidden: list[Path] = field(default_factory=list)
 
     def note_ignored(self, root: Path, folder: Path, filenames: list[str]) -> None:
         """Count what is left out in folder, given relative to root.
@@ -108,9 +123,11 @@ def find_audio_folders(
                 )
                 dirnames.clear()
                 continue
-            dirnames[:] = sorted(
-                d for d in dirnames if not is_skipped(d) and rel / d not in exclude
-            )
+            dirnames[:] = sorted(d for d in dirnames if rel / d not in exclude)
+            found.hidden += [
+                rel / d for d in dirnames if is_hidden(d) and has_album(folder / d)
+            ]
+            dirnames[:] = [d for d in dirnames if not is_skipped(d)]
             for name in [d for d in dirnames if not is_text(d)]:
                 found.unreadable[rel / name] = "its name is not valid UTF-8, rename it"
                 dirnames.remove(name)

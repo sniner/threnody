@@ -51,6 +51,8 @@ def ignored(found: Discovery) -> str:
         )
     if found.links:
         parts.append(f"links to folders ({joined(found.links)})")
+    if found.hidden:
+        parts.append(f"hidden folders with audio files ({joined(found.hidden)})")
     return "; ".join(parts)
 
 

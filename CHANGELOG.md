@@ -14,6 +14,7 @@ Format: [Keep a Changelog](https://keepachangelog.com)
   every format. `nfc`, `name_key` and `on_disk` are for names and paths that come from different
   systems. `FolderTags.of` finds the album that most files of a folder agree on
 - **Files with the suffix `.oga`** are recorded
+- **`scan`** mentions hidden folders with audio files, such as `.38 Special`, which it does not record
 
 ### Changed
 

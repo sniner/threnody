@@ -137,6 +137,19 @@ def test_name_that_is_not_utf8_on_disk(src: Path) -> None:
     assert "UTF-8" in find_audio_folders(src).unreadable[Path("A/B")]
 
 
+def test_hidden_folders_with_audio_files_are_noted(src: Path) -> None:
+    write(src / ".38 Special/Tour de Force (1983)/01 A.flac")
+    write(src / "Various/.hits/01 A.mp3")
+    write(src / "Various/.hits/._01 A.mp3")
+    write(src / ".config/settings.txt")
+    write(src / "Various/.git/objects/x")
+    write(src / "#recycle/Old/01 A.flac")
+    write(src / ".old/Band/01 A.flac")
+    found = find_audio_folders(src, exclude=frozenset({Path(".old")}))
+    assert found.hidden == [Path(".38 Special"), Path("Various/.hits")]
+    assert len(found.folders) == 2
+
+
 def test_names_beginning_with_dots(src: Path) -> None:
     write(src / "Metallica/...And Justice for All (1988)/01 Blackened.flac")
     write(src / ".Trash/Old/01 A.flac")

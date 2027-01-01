@@ -124,11 +124,12 @@ loses nothing.
 Audio files are those with the suffix `.flac`, `.m4a`, `.mp3`, `.dsf`, `.dff`,
 `.ogg`, `.oga`, `.opus`, `.wav`, `.aif` or `.aiff`. The scan mentions how many files it saw
 of other music formats, such as `.wv` or `.ape`, and does not record them. The same
-goes for audio files directly in SOURCE, which belong to no album, and for links to
-folders, which it does not follow. Hidden files and folders, NAS housekeeping
-folders (`@eaDir`, `#recycle`, ...) and the folders given with `--exclude` are
-skipped. A name that begins with three dots, such as `...And Justice for All`, does
-not count as hidden.
+goes for audio files directly in SOURCE, which belong to no album, for links to
+folders, which it does not follow, and for hidden folders with albums in them, such as
+`.38 Special`: rename the folder to have it recorded. Other hidden files and folders,
+NAS housekeeping folders (`@eaDir`, `#recycle`, ...) and the folders given with
+`--exclude` are skipped. A name that begins with three dots, such as
+`...And Justice for All`, does not count as hidden.
 
 ## What is recorded
 
