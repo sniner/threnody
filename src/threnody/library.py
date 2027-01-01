@@ -178,9 +178,10 @@ def resolve_only(
     """Return the folders a search is to be limited to, for find_audio_folders.
 
     The folders in only are relative to root or absolute paths inside it; the result
-    is relative to root and named as listed. A folder that may be a disc of an album
-    is widened to the folder above it, so the other discs are found as well. exclude
-    has folders as listed_folder returns them.
+    is relative to root and named as listed. A folder with audio files below an album
+    folder is widened to the folder above it: group_albums has to see the files there
+    and the other folders to tell whether they are the discs of one album. exclude has
+    folders as listed_folder returns them.
 
     Raises LibraryError for a folder that does not exist, is excluded or is root
     itself.
@@ -193,22 +194,25 @@ def resolve_only(
             raise LibraryError(f"{folder}: this is the whole library")
         if skipped := next((x for x in exclude if rel.is_relative_to(x)), None):
             raise LibraryError(f"{rel}: inside {skipped}, which is excluded")
-        if len(rel.parts) > 2 and may_be_disc(root, rel):
+        wide = widened(root, rel)
+        if wide != rel:
             log.info(
                 "%s: taking %s as a whole, its folders may be the discs of one album",
                 rel,
-                rel.parent,
+                wide,
             )
-            rel = rel.parent
-        result.add(rel)
+        result.add(wide)
     return frozenset(result)
 
 
-def may_be_disc(root: Path, rel: Path) -> bool:
+def widened(root: Path, rel: Path) -> Path:
+    """The folder that has to be searched to know the album of the files in rel."""
     try:
-        return holds_audio(root / rel) and not holds_audio(root / rel.parent)
+        while len(rel.parts) > 2 and holds_audio(root / rel):
+            rel = rel.parent
     except OSError as e:
         raise LibraryError(f"{rel}: cannot read it ({e.strerror or e})") from e
+    return rel
 
 
 @dataclass(frozen=True)
@@ -237,6 +241,11 @@ def group_albums(folders: Mapping[Path, FolderTags]) -> dict[Path, Path]:
     the MusicBrainz album id where there is one. Otherwise, and always directly
     below an artist folder, every folder is an album of its own: the albums of a
     box set or a series carry their own album names.
+
+    A folder that is missing in folders counts as one without audio files. So if
+    folders is only a part of the library, it needs the folders directly above and
+    beside the ones in it as well, or a folder is taken for a disc of an album that
+    it does not belong to.
     """
     siblings: dict[Path, list[Path]] = {}
     for folder in folders:

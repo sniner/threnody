@@ -2,6 +2,16 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com)
 
+## [Unreleased]
+
+### Fixed
+
+- **`scan --only`** and `threnody.resolve_only`: with a folder such as `Album/CD 1`, when `Album` has
+  audio files of its own, the scan ended with an error or recorded the files as part of `Album`. Such
+  a folder is now widened to the folder above it, like the other disc folders
+- **`scan --exclude`** with one disc of an album moved the recorded tracks of that disc to a wrong
+  folder. Files that are gone from the other discs stayed recorded
+
 ## [0.2.0] - 2026-12-29
 
 ### Breaking changes

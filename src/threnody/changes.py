@@ -150,8 +150,9 @@ def compare(
     recorded_albums: Collection[str],
     unseen: list[Path],
 ) -> list[AlbumScan]:
-    """Set the status of each album found; return the recorded albums that are
-    not albums any more, as merged into others or gone."""
+    """Set the status of each album found; return the other recorded albums that
+    change: merged into others, gone, or changed if only a part of the album was
+    looked at and files in it are gone."""
     claimed: dict[str, set[str]] = defaultdict(set)
     claimed_ids = set()
     for album in albums.values():
@@ -160,14 +161,15 @@ def compare(
                 claimed[f.recorded.album].add(album.folder)
                 claimed_ids.add(f.recorded.id)
     loose: dict[str, list[RecordedTrack]] = defaultdict(list)
-    kept = set()
+    # Albums with tracks in folders that were not looked at.
+    kept: set[str] = set()
     for t in recorded:
         if under(t.path, unseen):
             kept.add(t.album)
         elif t.id not in claimed_ids:
             loose[t.album].append(t)
     for album in albums.values():
-        set_status(album, albums, recorded_albums, claimed, loose)
+        set_status(album, albums, recorded_albums, claimed, loose, kept)
     renamed = {a.renamed_from for a in albums.values() if a.renamed_from}
     rest = []
     for folder in sorted(set(recorded_albums) - albums.keys() - renamed):
@@ -175,6 +177,8 @@ def compare(
             rest.append(AlbumScan(folder, "merged", gone=loose[folder]))
         elif folder not in kept:
             rest.append(AlbumScan(folder, "gone"))
+        elif loose[folder]:
+            rest.append(AlbumScan(folder, "changed", gone=loose[folder]))
     return rest
 
 
@@ -184,6 +188,7 @@ def set_status(
     recorded_albums: Collection[str],
     claimed: dict[str, set[str]],
     loose: dict[str, list[RecordedTrack]],
+    kept: set[str],
 ) -> None:
     if album.folder in recorded_albums:
         album.gone = loose[album.folder]
@@ -205,6 +210,7 @@ def set_status(
     if (
         len(sources) == 1
         and sources[0] not in albums
+        and sources[0] not in kept
         and claimed[sources[0]] == {album.folder}
     ):
         album.status = "renamed"

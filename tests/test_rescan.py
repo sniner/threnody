@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from helpers import fake_read, query, write
 
+from threnody.changes import under
 from threnody.scan import scan
 from threnody.tags import AudioFile, Stream, Tags
 
@@ -50,7 +51,15 @@ class Library:
     def place(self) -> Path:
         pick = self.rnd.choice
         folder = self.root / pick("AB") / pick(ALBUMS) / pick((*FOLDERS, ""))
+        if self.rnd.random() < 0.2:
+            folder /= pick(FOLDERS)
         return folder / f"0{self.rnd.randint(1, 3)} s.flac"
+
+    def folder(self) -> Path:
+        """A folder with audio files in it or below it, relative to the library."""
+        files = (p.relative_to(self.root) for p in self.root.rglob("*.flac"))
+        folders = {above for file in files for above in file.parents} - {Path()}
+        return self.rnd.choice(sorted(folders))
 
     def change(self) -> None:
         files = sorted(self.root.rglob("*.flac"))
@@ -91,6 +100,105 @@ def test_rescan_equals_new_scan(tmp_path: Path, seed: int) -> None:
         scan(lib.root, fresh, read=read, allow_missing=True)
         for sql in CONTENT:
             assert query(db, sql) == query(fresh, sql), f"step {step}"
+
+
+def content(db: Path, *only: Path) -> list[list[tuple]]:
+    """What is recorded, or the part of it for the albums in the folders of only."""
+    return [
+        [r for r in query(db, sql) if not only or under(r[0], only)] for sql in CONTENT
+    ]
+
+
+def changed_library(root: Path, rnd: random.Random, db: Path) -> Library:
+    """A library that has changed since it was scanned into db."""
+    lib = Library(root, rnd)
+    for _ in range(rnd.randint(4, 10)):
+        lib.put(lib.place())
+    scan(lib.root, db, read=read)
+    for _ in range(rnd.randint(1, 3)):
+        lib.change()
+    lib.put(lib.place())
+    return lib
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_scan_of_one_folder_equals_new_scan(tmp_path: Path, seed: int) -> None:
+    db, fresh = tmp_path / "x.db", tmp_path / "fresh.db"
+    lib = changed_library(tmp_path / "music", random.Random(seed), db)
+    only = frozenset({lib.folder()})
+    result = scan(None, db, read=read, allow_missing=True, only=only)
+    scan(lib.root, fresh, read=read)
+    assert content(db, *result.only) == content(fresh, *result.only)
+    scan(None, db, read=read, allow_missing=True)
+    assert content(db) == content(fresh)
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_scan_without_one_folder_equals_new_scan(tmp_path: Path, seed: int) -> None:
+    db, fresh = tmp_path / "x.db", tmp_path / "fresh.db"
+    lib = changed_library(tmp_path / "music", random.Random(seed), db)
+    excluded = lib.folder()
+    before = tracks(db)
+    scan(None, db, read=read, allow_missing=True, exclude=frozenset({excluded}))
+    scan(lib.root, fresh, read=read, exclude=frozenset({excluded}))
+    kept = {t for t in before if under("/".join(t), [excluded])}
+    assert tracks(db) == tracks(fresh) | kept
+    scan(None, db, read=read, allow_missing=True)
+    scan(lib.root, tmp_path / "all.db", read=read)
+    assert content(db) == content(tmp_path / "all.db")
+
+
+def tracks(db: Path) -> set[tuple]:
+    sql = "SELECT folder, file FROM track t JOIN album a ON a.id = t.album_id"
+    return set(query(db, sql))
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+@pytest.mark.parametrize(
+    ("above", "only", "widened"),
+    [
+        ("Band/Box", "Band/Box/CD 1", "Band/Box"),
+        # The folder above may itself be one disc of several.
+        ("Band/Box/CD 2", "Band/Box/CD 2/CD 1", "Band/Box"),
+    ],
+)
+def test_only_below_a_folder_with_audio_files(
+    tmp_path: Path, above: str, only: str, widened: str, recorded: bool
+) -> None:
+    src, db, fresh = tmp_path / "music", tmp_path / "x.db", tmp_path / "fresh.db"
+    write(src / above / "01 Bonus.flac", b"Bonus|1")
+    write(src / only / "01 Live.flac", b"Live|2")
+    scan(src, fresh, read=read)
+    if recorded:
+        scan(src, db, read=read)
+    result = scan(src, db, read=read, only=frozenset({Path(only)}))
+    assert result.only == frozenset({Path(widened)})
+    assert content(db) == content(fresh)
+
+
+def test_excluded_disc_stays_in_its_album(tmp_path: Path) -> None:
+    src, db = tmp_path / "music", tmp_path / "x.db"
+    first = write(src / "Band/Box/Part A/01 x.flac", b"Live|1")
+    write(src / "Band/Box/Part B/01 y.flac", b"Live|2")
+    scan(src, db, read=read)
+    exclude = frozenset({Path("Band/Box/Part B")})
+    result = scan(None, db, read=read, exclude=exclude)
+    assert [(a.folder, a.status) for a in result.albums] == [
+        ("Band/Box/Part A", "new"),
+        ("Band/Box", "merged"),
+    ]
+    assert tracks(db) == {
+        ("Band/Box", "Part B/01 y.flac"),
+        ("Band/Box/Part A", "01 x.flac"),
+    }
+
+    scan(None, db, read=read)
+    first.unlink()
+    result = scan(None, db, read=read, exclude=exclude)
+    assert [(a.folder, a.status, a.counts()) for a in result.albums] == [
+        ("Band/Box", "changed", "1 gone")
+    ]
+    assert tracks(db) == {("Band/Box", "Part B/01 y.flac")}
 
 
 def test_album_that_loses_its_discs_is_updated(tmp_path: Path) -> None:

@@ -39,8 +39,8 @@ threnody [--db FILE] find WORD...
   may be repeated (see [Settings](#settings))
 - `--only DIR`: scan only this folder of SOURCE, given relative to it; may be
   repeated. Albums outside these folders stay as they are recorded. A folder
-  that may be one disc of an album is widened to the folder above it, so the
-  other discs are seen.
+  with audio files inside an album folder is widened to the album folder, as it
+  may be one disc of several.
 - `--allow-missing`: accept any number of albums that are gone from SOURCE
 - `-v` logs every file read, `-q` only problems
 
