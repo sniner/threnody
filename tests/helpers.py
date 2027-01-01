@@ -4,7 +4,16 @@ import sqlite3
 from pathlib import Path
 
 from threnody.library import parse_folder
-from threnody.tags import AudioFile, Stream, TagError, Tags
+from threnody.tags import AudioFile, Reader, Stream, TagError, Tags
+
+ALBUM = Path(
+    "Johann Sebastian Bach/Johann Sebastian Bach – Brandenburgische Konzerte (1982) [ripped] [owned]"
+)
+DISC = Path(
+    "Bush/Bush – The Science of Things/Bush - The Science of Things – Disc 2 (1999) [found]"
+)
+VARIOUS = Path("Various/Forum West (1967) [ripped]")
+HARVEST = Path("Neil Young/Harvest (1972)")
 
 
 def write(path: Path, data: bytes = b"x") -> Path:
@@ -42,3 +51,13 @@ def query(db: Path, sql: str) -> list[tuple]:
         return [tuple(r) for r in con.execute(sql)]
     finally:
         con.close()
+
+
+def counting(reads: list[str], read: Reader = fake_read) -> Reader:
+    """read, but the name of every file read is added to reads."""
+
+    def counted(path: Path) -> AudioFile:
+        reads.append(path.name)
+        return read(path)
+
+    return counted

@@ -207,7 +207,6 @@ def open_db(path: Path | None) -> sqlite3.Connection:
         con = sqlite3.connect(":memory:" if path is None else path)
     except sqlite3.OperationalError as e:
         raise DbError(f"{path}: {e}") from e
-    con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     try:
         tables = con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -238,7 +237,6 @@ def open_copy(path: Path) -> sqlite3.Connection:
         disk.backup(con)
     finally:
         disk.close()
-    con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     return con
 

@@ -12,7 +12,7 @@ Format: [Keep a Changelog](https://keepachangelog.com)
 
 - **Use in Python**: `text_tags` gives access to all text tags of a file, under the same names for
   every format. `nfc`, `name_key` and `on_disk` are for names and paths that come from different
-  systems
+  systems. `FolderTags.of` finds the album that most files of a folder agree on
 - **Files with the suffix `.oga`** are recorded
 
 ### Changed

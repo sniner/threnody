@@ -6,7 +6,8 @@ import pytest
 from helpers import fake_read, write
 
 from threnody import listed_folder, name_key, nfc, on_disk, parse_path
-from threnody.scan import in_nfc, scan
+from threnody.reading import in_nfc
+from threnody.scan import scan
 
 COMPOSED = "Bj\xf6rk"
 DECOMPOSED = "Bjo\u0308rk"

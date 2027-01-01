@@ -225,6 +225,20 @@ class FolderTags:
     album: str | None
     musicbrainz_id: str | None
 
+    @classmethod
+    def of(
+        cls, albums: Iterable[str | None], musicbrainz_ids: Iterable[str | None]
+    ) -> "FolderTags":
+        """Make it of the album and the MusicBrainz album id of every file."""
+        return cls(most_common(albums), most_common(musicbrainz_ids))
+
+
+def most_common(values: Iterable[str | None]) -> str | None:
+    """Return the most frequent value, of several the smallest, so that the order of the
+    files does not matter."""
+    counts = Counter(v for v in values if v)
+    return min(counts, key=lambda v: (-counts[v], v)) if counts else None
+
 
 def disc_parent(folder: Path, audio_folders: Mapping[Path, object]) -> Path | None:
     """The folder above folder if it can be an album made of disc folders: not an

@@ -1,14 +1,31 @@
 """What a scan changes: the albums made of the folders read, compared with the
-inventory track by track."""
+inventory track by track. Nothing here reads files or the database."""
 
+import datetime
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from .db import RecordedTrack
 from .library import FolderTags, disc_parent, group_albums
 from .tags import AudioFile
+
+# reread: the same file, recorded by an older threnody or with an error that is still
+# there. unread: the file cannot be accessed.
+FileStatus = Literal["new", "changed", "unchanged", "reread", "unread"]
+
+# merged: a recorded album whose files now belong to other albums.
+AlbumStatus = Literal["new", "changed", "renamed", "unchanged", "merged", "gone", "error"]
+
+# The statuses of an album that is in the library after the scan.
+PRESENT: tuple[AlbumStatus, ...] = ("new", "changed", "renamed", "unchanged")
+
+# Folder -> name of each audio file in it -> where to find the file. Folders and names
+# are in NFC, as in the inventory. The last path is as the file system lists it, since a
+# file may not open under another Unicode form of its name.
+Files = dict[Path, dict[str, Path]]
 
 
 @dataclass
@@ -16,15 +33,11 @@ class FileScan:
     name: str
     size: int
     mtime_ns: int
-    # new, changed, unchanged, reread: the same file, recorded by an older threnody or
-    # with an error that is still there, or unread: the file cannot be accessed.
-    status: str
+    status: FileStatus
     # The track this file was recorded as, also when its folder was renamed since.
     recorded: RecordedTrack | None = None
     audio: AudioFile | None = None
     error: str | None = None
-    # Relative to the album folder; set once the album is known.
-    file: str = ""
 
 
 @dataclass
@@ -39,32 +52,23 @@ class FolderScan:
     error: str | None = None
 
     def tags(self) -> FolderTags:
-        albums: Counter[str] = Counter()
-        ids: Counter[str] = Counter()
+        albums, ids = [], []
         for f in self.files:
             if f.audio is not None:
-                album, mb = f.audio.tags.album, f.audio.tags.musicbrainz_album_id
+                albums.append(f.audio.tags.album)
+                ids.append(f.audio.tags.musicbrainz_album_id)
             elif f.recorded is not None and f.status in ("unchanged", "unread"):
-                album, mb = f.recorded.album_tag, f.recorded.musicbrainz_album_id
-            else:
-                continue
-            albums.update([album] if album else [])
-            ids.update([mb] if mb else [])
-        return FolderTags(most_common(albums), most_common(ids))
-
-
-def most_common(counts: Counter[str]) -> str | None:
-    """The most frequent value, a tie going to the smallest, as in Writer.majority."""
-    return min(counts, key=lambda v: (-counts[v], v)) if counts else None
+                albums.append(f.recorded.album_tag)
+                ids.append(f.recorded.musicbrainz_album_id)
+        return FolderTags.of(albums, ids)
 
 
 @dataclass
 class AlbumScan:
     folder: str
-    # new, changed, renamed or unchanged for an album in the library; merged for a
-    # recorded album whose files now belong to other albums; gone; error.
-    status: str = "unchanged"
-    files: list[FileScan] = field(default_factory=list)
+    status: AlbumStatus = "unchanged"
+    # By their path relative to the album folder.
+    files: dict[str, FileScan] = field(default_factory=dict)
     # Recorded tracks of this album whose files are gone.
     gone: list[RecordedTrack] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -74,19 +78,90 @@ class AlbumScan:
 
     @property
     def reread(self) -> bool:
-        return any(f.status == "reread" for f in self.files)
+        return any(f.status == "reread" for f in self.files.values())
 
     def counts(self) -> str:
-        c = Counter(f.status for f in self.files)
+        c = Counter(f.status for f in self.files.values())
         parts = [f"{c[s]} {s}" for s in ("new", "changed") if c[s]]
         if self.gone:
             parts.append(f"{len(self.gone)} gone")
         return ", ".join(parts)
 
 
+@dataclass
+class ScanResult:
+    albums: list[AlbumScan]
+    started: datetime.datetime
+    # The folders the scan was limited to with --only; empty for a full scan.
+    only: frozenset[Path] = frozenset()
+
+    def having(self, status: AlbumStatus) -> list[AlbumScan]:
+        return [a for a in self.albums if a.status == status]
+
+    @property
+    def errors(self) -> list[AlbumScan]:
+        return [a for a in self.albums if a.errors]
+
+    @property
+    def tracks(self) -> int:
+        """The number of tracks recorded for the albums looked at."""
+        files = (f for a in self.albums if a.status in PRESENT for f in a.files.values())
+        return sum(f.status != "unread" or f.recorded is not None for f in files)
+
+
 def under(path: str, folders: Iterable[Path]) -> bool:
     place = Path(path)
     return any(place.is_relative_to(f) for f in folders)
+
+
+def find_moves(
+    folders: Files, recorded: list[RecordedTrack], unseen: list[Path]
+) -> dict[Path, str]:
+    """Pair folders not recorded yet with recorded folders that are gone and held
+    the same file names: the folder was renamed, or an album folder above it.
+
+    A pair is taken only when the file names occur in one new and one gone folder.
+    A wrong pair is harmless: the files that differ are read, and the tracks end up
+    as they would after removing the old folder and adding the new one.
+    """
+    recorded_names: dict[str, set[str]] = defaultdict(set)
+    for t in recorded:
+        folder, _, name = t.path.rpartition("/")
+        recorded_names[folder].add(name)
+    found = {rel.as_posix() for rel in folders}
+    gone_by_names: dict[frozenset[str], list[str]] = defaultdict(list)
+    for folder, names in recorded_names.items():
+        if folder not in found and not under(folder, unseen):
+            gone_by_names[frozenset(names)].append(folder)
+    new_by_names: dict[frozenset[str], list[Path]] = defaultdict(list)
+    for rel, names in folders.items():
+        if rel.as_posix() not in recorded_names:
+            new_by_names[frozenset(names)].append(rel)
+    return {
+        rels[0]: gone_by_names[key][0]
+        for key, rels in new_by_names.items()
+        if len(rels) == 1 and len(gone_by_names.get(key, [])) == 1
+    }
+
+
+def gone_albums(
+    folders: Files,
+    moves: dict[Path, str],
+    recorded: list[RecordedTrack],
+    albums: list[str],
+    unseen: list[Path],
+) -> list[str]:
+    """The recorded albums of which no file is found, before any file is read."""
+    present = {
+        f"{moves.get(rel, rel.as_posix())}/{name}"
+        for rel, names in folders.items()
+        for name in names
+    }
+    alive = {t.album for t in recorded if t.path in present or under(t.path, unseen)}
+    # An album folder with a folder found at or below it is not gone either: its
+    # files may all be new.
+    covered = {p.as_posix() for rel in folders for p in (rel, *rel.parents)}
+    return [a for a in albums if a not in alive and a not in covered]
 
 
 def assemble(
@@ -125,11 +200,11 @@ def assemble(
         album = album_of[scan.folder]
         entry = albums.setdefault(album.as_posix(), AlbumScan(album.as_posix()))
         for f in scan.files:
-            f.file = (scan.folder.relative_to(album) / f.name).as_posix()
-            entry.files.append(f)
+            file = (scan.folder.relative_to(album) / f.name).as_posix()
+            entry.files[file] = f
             if f.error:
                 what = "this file" if f.status == "unread" else "the tags"
-                entry.errors.append(f"{f.file}: cannot read {what}: {f.error}")
+                entry.errors.append(f"{file}: cannot read {what}: {f.error}")
     rest = compare(albums, recorded, recorded_albums, unseen)
     errors = [
         AlbumScan(f.folder.as_posix(), "error", errors=[failure(f)]) for f in failed
@@ -159,7 +234,7 @@ def compare(
     claimed: dict[str, set[str]] = defaultdict(set)
     claimed_ids = set()
     for album in albums.values():
-        for f in album.files:
+        for f in album.files.values():
             if f.recorded is not None:
                 claimed[f.recorded.album].add(album.folder)
                 claimed_ids.add(f.recorded.id)
@@ -197,19 +272,19 @@ def set_status(
         album.gone = loose[album.folder]
         moved = any(
             f.recorded is not None
-            and (f.recorded.album, f.recorded.file) != (album.folder, f.file)
-            for f in album.files
+            and (f.recorded.album, f.recorded.file) != (album.folder, file)
+            for file, f in album.files.items()
         )
         lost = claimed[album.folder] - {album.folder}
         if (
             moved
             or lost
             or album.gone
-            or any(f.status in ("new", "changed") for f in album.files)
+            or any(f.status in ("new", "changed") for f in album.files.values())
         ):
             album.status = "changed"
         return
-    sources = sorted({f.recorded.album for f in album.files if f.recorded is not None})
+    sources = sorted({f.recorded.album for f in album.files.values() if f.recorded})
     if (
         len(sources) == 1
         and sources[0] not in albums

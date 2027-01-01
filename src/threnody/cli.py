@@ -10,7 +10,8 @@ from pathlib import Path
 from . import __version__
 from .db import DbError, get_meta, open_readonly, unusable
 from .lookup import find, fold
-from .scan import Refusal, scan, verdict
+from .report import verdict
+from .scan import Refusal, scan
 
 log = logging.getLogger("threnody")
 
@@ -49,6 +50,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         ),
     )
     p.add_argument("words", nargs="+", metavar="WORD", help="a word to look for")
+    p.set_defaults(run=run_find)
     return parser.parse_args(argv)
 
 
@@ -116,6 +118,7 @@ def add_scan(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
         action="store_true",
         help="accept any number of albums that are gone from SOURCE",
     )
+    p.set_defaults(run=run_scan)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -124,9 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         logging.DEBUG if args.verbose else logging.WARNING if args.quiet else logging.INFO
     )
     logging.basicConfig(level=level, format="%(message)s", stream=sys.stderr)
-    if args.command == "find":
-        return run_find(args.db, args.words)
-    return run_scan(args)
+    return args.run(args)
 
 
 def run_scan(args: argparse.Namespace) -> int:
@@ -154,8 +155,10 @@ def run_scan(args: argparse.Namespace) -> int:
     return 1 if result.errors else 0
 
 
-def run_find(db: Path, words: list[str]) -> int:
+def run_find(args: argparse.Namespace) -> int:
     """Print the matching album folders; exit 1 when there is none, as grep does."""
+    db: Path = args.db
+    words: list[str] = args.words
     if not any(map(fold, words)):
         log.error("%s: no letters or digits to look for", " ".join(words))
         return 2

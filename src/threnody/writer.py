@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .changes import AlbumScan, FileScan
 from .db import READER, Names
-from .library import parse_path
+from .library import most_common, parse_path
 
 YEAR_RE = re.compile(r"\d{4}")
 
@@ -20,16 +20,16 @@ def suffix_of(file: str) -> str:
     return Path(file).suffix.lstrip(".").lower()
 
 
-def track_row(album_id: int, f: FileScan) -> dict[str, object]:
+def track_row(album_id: int, file: str, f: FileScan) -> dict[str, object]:
     """The columns of a track row; a file whose tags could not be read keeps its
     name, size and suffix so the inventory still lists it."""
     audio = f.audio
     row: dict[str, object] = {
         "album_id": album_id,
-        "file": f.file,
+        "file": file,
         "size": f.size,
         "mtime_ns": f.mtime_ns,
-        "format": audio.stream.format if audio else suffix_of(f.file),
+        "format": audio.stream.format if audio else suffix_of(file),
         "lossless": int(audio.stream.lossless) if audio else 0,
         "error": f.error,
         "reader": READER,
@@ -89,16 +89,16 @@ class Writer:
                 ),
             )
         album_id = self.album_id(scan.folder)
-        for f in scan.files:
+        for file, f in scan.files.items():
             if f.status not in ("unchanged", "unread"):
-                self.write_track(album_id, f)
+                self.write_track(album_id, file, f)
             elif f.recorded and (f.recorded.album, f.recorded.file) != (
                 scan.folder,
-                f.file,
+                file,
             ):
                 self.con.execute(
                     "UPDATE track SET album_id = ?, file = ? WHERE id = ?",
-                    (album_id, f.file, f.recorded.id),
+                    (album_id, file, f.recorded.id),
                 )
         self.touched[scan.folder] = scan.status != "unchanged"
 
@@ -137,12 +137,12 @@ class Writer:
         )
         return cur.fetchone()[0]
 
-    def write_track(self, album_id: int, f: FileScan) -> None:
-        row = track_row(album_id, f)
+    def write_track(self, album_id: int, file: str, f: FileScan) -> None:
+        row = track_row(album_id, file, f)
         if f.recorded is not None:
             self.con.execute("DELETE FROM track WHERE id = ?", (f.recorded.id,))
         self.con.execute(
-            "DELETE FROM track WHERE album_id = ? AND file = ?", (album_id, f.file)
+            "DELETE FROM track WHERE album_id = ? AND file = ?", (album_id, file)
         )
         cols = ", ".join(row)
         marks = ", ".join("?" * len(row))
@@ -165,16 +165,6 @@ class Writer:
             ],
         )
 
-    def majority(self, album_id: int, column: str) -> str | None:
-        """The value most tracks of the album agree on."""
-        row = self.con.execute(
-            f"SELECT {column} FROM track WHERE album_id = ? AND {column} IS NOT NULL "
-            f"AND {column} != '' GROUP BY {column} ORDER BY COUNT(*) DESC, {column} "
-            "LIMIT 1",
-            (album_id,),
-        ).fetchone()
-        return None if row is None else str(row[0])
-
     def refresh_all(self) -> None:
         """Set title, year, id and markers of every album again, from what is
         recorded, without counting it as a change."""
@@ -187,19 +177,24 @@ class Writer:
         """Set the album's title, year and id from its tracks, falling back to the
         folder names, and its markers from the folder names; touch records today
         as the day the album last changed."""
-        files = self.con.execute("SELECT file FROM track WHERE album_id = ?", (album_id,))
-        discs = {Path(f).parent for (f,) in files} - {Path()}
+        tracks = self.con.execute(
+            "SELECT file, album_tag, date, original_date, musicbrainz_album_id "
+            "FROM track WHERE album_id = ?",
+            (album_id,),
+        ).fetchall()
+        files, *columns = zip(*tracks, strict=True) if tracks else [()] * 5
+        title, date, original_date, musicbrainz_id = map(most_common, columns)
+        discs = {Path(f).parent for f in files} - {Path()}
         info = parse_path(Path(folder), sorted(discs))
-        date = self.majority(album_id, "date")
         self.con.execute(
             "UPDATE album SET title = ?, year = ?, original_year = ?, date = ?, "
             "musicbrainz_id = ?, scanned = coalesce(?, scanned) WHERE id = ?",
             (
-                self.majority(album_id, "album_tag") or info.title,
+                title or info.title,
                 year_of(date) or info.year,
-                year_of(self.majority(album_id, "original_date")),
+                year_of(original_date),
                 date,
-                self.majority(album_id, "musicbrainz_album_id") or info.musicbrainz_id,
+                musicbrainz_id or info.musicbrainz_id,
                 self.today if touch else None,
                 album_id,
             ),

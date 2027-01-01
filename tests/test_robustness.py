@@ -11,26 +11,14 @@ import time
 import unicodedata
 from pathlib import Path
 
-import mutagen.id3
-import mutagen.mp4
 import pytest
-from helpers import fake_read, query, write
-from mutagen._vorbis import VCommentDict
+from helpers import HARVEST, fake_read, query, write
 
 import threnody
 from threnody.cli import main
-from threnody.library import LibraryError, find_audio_folders, listed_folder, resolve_only
+from threnody.library import LibraryError, listed_folder
 from threnody.scan import Refusal, scan
-from threnody.tags import AudioFile, TagError, read_audio, tags_of
-
-HARVEST = Path("Neil Young/Harvest (1972)")
-
-
-@pytest.fixture
-def src(tmp_path: Path) -> Path:
-    write(tmp_path / "music" / HARVEST / "01 Out.flac")
-    write(tmp_path / "music" / "Incoming/Demo/01 New.flac")
-    return tmp_path / "music"
+from threnody.tags import AudioFile, TagError, read_audio
 
 
 def albums(db: Path) -> list[str]:
@@ -65,16 +53,6 @@ def test_folder_in_another_case(src: Path, tmp_path: Path) -> None:
     scan(src, db, read=fake_read)
     scan(None, db, read=fake_read, only=frozenset({typed}))
     assert albums(db) == ["Incoming/Demo", HARVEST.as_posix()]
-
-
-def test_folders_outside_the_library_are_refused(src: Path) -> None:
-    write(src.parent / "other/X/01 Z.flac")
-    with pytest.raises(LibraryError, match=r"without '\.\.'"):
-        resolve_only(src, [Path("../other")])
-    with pytest.raises(LibraryError, match="not a folder of"):
-        resolve_only(src, [src.parent / "other"])
-    with pytest.raises(LibraryError, match="the whole library"):
-        resolve_only(src, [src])
 
 
 def test_absolute_exclude(src: Path, tmp_path: Path) -> None:
@@ -143,32 +121,6 @@ def test_locked_database_is_noticed_before_reading(
     assert reads == []
 
 
-def test_values_of_tags() -> None:
-    comments = VCommentDict()
-    comments["title"] = ["I. Moderato; Allegro"]
-    comments["album"] = ["Songs; Dances"]
-    comments["album artist"] = ["One; Two"]
-    comments["year"] = ["1972"]
-    comments["tracknumber"] = ["20240101202401012024"]
-    tags = tags_of(comments)
-    assert (tags.title, tags.album) == ("I. Moderato; Allegro", "Songs; Dances")
-    assert tags.credits == [("album_artist", "One"), ("album_artist", "Two")]
-    assert (tags.date, tags.number) == ("1972", None)
-    comments["albumartist"] = ["Three"]
-    comments["date"] = ["1971"]
-    assert tags_of(comments).credits == [("album_artist", "Three")]
-    assert tags_of(comments).date == "1971"
-
-    atoms = mutagen.mp4.MP4Tags()
-    atoms["----:com.apple.iTunes:ALBUM ARTIST"] = [b"One"]
-    assert tags_of(atoms).credits == [("album_artist", "One")]
-    frames = mutagen.id3.ID3()
-    frames.add(mutagen.id3.TXXX(encoding=3, desc="ALBUM ARTIST", text=["One"]))
-    frames.add(mutagen.id3.TIT2(encoding=3, text=["x\udcff"]))
-    assert tags_of(frames).credits == [("album_artist", "One")]
-    assert tags_of(frames).title == "x?"
-
-
 def dsf(channels: int = 2, rate: int = 2822400, offset: int = 0) -> bytes:
     data = b"\x55" * 8192
     size = 28 + 52 + 12 + len(data)
@@ -201,37 +153,6 @@ def test_damaged_files_do_not_end_the_scan(src: Path, tmp_path: Path) -> None:
         ("dsf", 0),
         ("dsf", 0),
     ]
-
-
-def test_names_that_are_not_utf8(src: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Not every file system takes such names, so a tilde stands for a bad byte.
-    monkeypatch.setattr("threnody.library.is_text", lambda name: "~" not in name)
-    write(src / "notes ~.txt")
-    write(src / "01 ~.flac")
-    write(src / "Neil Young/scan ~.jpg")
-    write(src / "A/B/01 ~.flac")
-    write(src / "A/B/CD 1/01 A.flac")
-    write(src / "A/C ~/01 A.flac")
-    found = find_audio_folders(src)
-    assert list(found.folders) == [Path("Incoming/Demo"), HARVEST]
-    assert list(found.unreadable) == [Path("A/C ~"), Path("A/B")]
-    assert all("UTF-8" in reason for reason in found.unreadable.values())
-
-
-def test_name_that_is_not_utf8_on_disk(src: Path) -> None:
-    try:
-        write(src / "A/B" / os.fsdecode(b"01 \xff.flac"))
-    except OSError:
-        pytest.skip("this file system only takes UTF-8 names")
-    assert "UTF-8" in find_audio_folders(src).unreadable[Path("A/B")]
-
-
-def test_names_beginning_with_dots(src: Path) -> None:
-    write(src / "Metallica/...And Justice for All (1988)/01 Blackened.flac")
-    write(src / ".Trash/Old/01 A.flac")
-    found = find_audio_folders(src).folders
-    assert Path("Metallica/...And Justice for All (1988)") in found
-    assert len(found) == 3
 
 
 def test_file_that_cannot_be_accessed(src: Path, tmp_path: Path) -> None:
@@ -306,11 +227,6 @@ def test_source_with_two_dots(
     assert [a.status for a in result.albums] == ["unchanged"]
 
 
-def test_only_with_a_folder_inside_another(src: Path) -> None:
-    only = [Path("Neil Young"), HARVEST, Path("Incoming")]
-    assert resolve_only(src, only) == {Path("Neil Young"), Path("Incoming")}
-
-
 @pytest.mark.parametrize("value", ["Incoming", '"Incoming"', "[1]", "{}"])
 def test_damaged_exclude_setting(src: Path, tmp_path: Path, value: str) -> None:
     db = tmp_path / "x.db"
@@ -320,32 +236,6 @@ def test_damaged_exclude_setting(src: Path, tmp_path: Path, value: str) -> None:
     con.close()
     with pytest.raises(Refusal, match="meta.exclude.*JSON list"):
         scan(None, db, read=fake_read)
-
-
-def test_find_with_an_unusable_database(
-    src: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    db = tmp_path / "x.db"
-    scan(src, db, read=fake_read)
-    find = ["--db", str(db), "find", "harvest"]
-    connect = sqlite3.connect
-    other = connect(db, isolation_level=None)
-    other.execute("BEGIN EXCLUSIVE")
-    monkeypatch.setattr(
-        sqlite3, "connect", lambda p, uri=False: connect(p, timeout=0.05, uri=uri)
-    )
-    assert main(find) == 2
-    assert "another program is writing" in caplog.messages[-1]
-    other.close()
-    assert main(find) == 0
-    db.chmod(0)
-    if not os.access(db, os.R_OK):
-        assert main(find) == 2
-        assert "cannot open it" in caplog.messages[-1]
-    db.chmod(0o644)
 
 
 @pytest.mark.parametrize("jobs", ["0", "-3", "x"])
@@ -397,3 +287,28 @@ def test_interrupted_scan_stops_reading(
     assert len(reads) < 60
     assert caplog.messages[-1] == "interrupted, nothing was written"
     assert albums(tmp_path / "x.db") == []
+
+
+def test_unreadable_disc_leaves_the_album_as_recorded(src: Path, tmp_path: Path) -> None:
+    db, album = tmp_path / "x.db", src / "A/Live"
+    for n in (1, 2):
+        write(album / f"CD {n}/01 A{n}.flac")
+    scan(src, db, read=fake_read)
+    write(album / "CD 1/02 B.flac")
+    (album / "CD 2").chmod(0)
+    if os.access(album / "CD 2", os.R_OK):
+        pytest.skip("root can read every folder")
+    try:
+        result = scan(None, db, read=fake_read)
+    finally:
+        (album / "CD 2").chmod(0o755)
+    assert [(a.folder, a.errors) for a in result.errors] == [
+        (
+            "A/Live/CD 1",
+            ["left as recorded, another disc folder of its album could not be read"],
+        ),
+        ("A/Live/CD 2", ["cannot read this folder: Permission denied"]),
+    ]
+    assert files(db, Path("A/Live")) == ["CD 1/01 A1.flac", "CD 2/01 A2.flac"]
+    scan(None, db, read=fake_read)
+    assert len(files(db, Path("A/Live"))) == 3

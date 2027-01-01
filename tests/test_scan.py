@@ -1,150 +1,24 @@
+"""Scans of a small library and what they record."""
+
 import os
 import sqlite3
 from pathlib import Path
 
-import mutagen.id3
-import mutagen.mp4
 import pytest
-from helpers import fake_read, query, write
-from mutagen._vorbis import VCommentDict
+from helpers import ALBUM, DISC, VARIOUS, counting, fake_read, query, write
 
 from threnody.cli import main
-from threnody.db import get_meta, open_db, open_readonly
+from threnody.db import get_meta, open_db
 from threnody.library import (
-    FolderTags,
     find_audio_folders,
-    group_albums,
-    parse_folder,
-    parse_path,
 )
-from threnody.lookup import find
-from threnody.names import nfc
-from threnody.scan import Refusal, scan, verdict
-from threnody.tags import AudioFile, tags_of
-
-ALBUM = Path(
-    "Johann Sebastian Bach/Johann Sebastian Bach – Brandenburgische Konzerte (1982) [ripped] [owned]"
-)
-DISC = Path(
-    "Bush/Bush – The Science of Things/Bush - The Science of Things – Disc 2 (1999) [found]"
-)
-VARIOUS = Path("Various/Forum West (1967) [ripped]")
-
-
-@pytest.fixture
-def library(tmp_path: Path) -> Path:
-    src = tmp_path / "music"
-    write(src / ALBUM / "01 Allegro.flac", b"a" * 100)
-    write(src / ALBUM / "02 Andante.flac", b"b" * 100)
-    write(src / ALBUM / "cover.jpg")
-    write(src / ALBUM / ".DS_Store")
-    write(src / DISC / "01 Warm Machine.mp3", b"c" * 100)
-    write(src / VARIOUS / "01 Intro.flac", b"d" * 100)
-    write(src / "@eaDir" / "Junk" / "01 x.flac")
-    write(src / "Incoming" / "New Band - Demo" / "01 y.flac")
-    return src
+from threnody.report import verdict
+from threnody.scan import Refusal, scan
+from threnody.tags import AudioFile
 
 
 def run(src: Path | None, db: Path, **kwargs: object):
     return scan(src, db, read=fake_read, jobs=2, **kwargs)  # type: ignore[arg-type]
-
-
-def test_find_audio_folders(library: Path) -> None:
-    found = find_audio_folders(library, frozenset({Path("Incoming")}))
-    assert list(found.folders) == [DISC, ALBUM, VARIOUS]
-    assert found.folders[ALBUM] == ["01 Allegro.flac", "02 Andante.flac"]
-    assert list(find_audio_folders(library).folders) == [
-        DISC,
-        Path("Incoming/New Band - Demo"),
-        ALBUM,
-        VARIOUS,
-    ]
-
-
-def test_parse_folder() -> None:
-    info = parse_folder(
-        "AC-DC – Back in Black (2003-02-18) [ripped] [accurate] [owned] "
-        "{musicbrainz-83ff6988-2f79-40b9-82d5-437f2a5da5f3}"
-    )
-    assert info.title == "Back in Black"
-    assert info.year == 2003
-    assert info.markers == ("ripped", "accurate", "owned")
-    assert info.musicbrainz_id == "83ff6988-2f79-40b9-82d5-437f2a5da5f3"
-    info = parse_folder("Bloodhound Gang (1999) - Hooray for Boobies [found]")
-    assert (info.title, info.year) == ("Bloodhound Gang - Hooray for Boobies", 1999)
-    info = parse_folder("1973 - Clannad")
-    assert (info.title, info.year) == ("Clannad", 1973)
-    info = parse_folder("Buffy the Vampire Slayer")
-    assert (info.title, info.year, info.markers) == ("Buffy the Vampire Slayer", None, ())
-    info = parse_folder("The Rolling Stones – Aftermath (1996) [hires][found][UK]")
-    assert info.markers == ("hires", "found", "UK")
-    assert info.title == "Aftermath"
-
-
-def test_vorbis_tags() -> None:
-    comments = VCommentDict()
-    comments["title"] = ["Allegro"]
-    comments["album"] = ["Brandenburgische Konzerte"]
-    comments["date"] = ["1982"]
-    comments["tracknumber"] = ["03"]
-    comments["genre"] = ["Classical;Baroque", "Baroque"]
-    comments["artist"] = ["Johann Sebastian Bach; Trevor Pinnock"]
-    comments["composer"] = ["Johann Sebastian Bach"]
-    comments["performer"] = ["The English Concert", "Trevor Pinnock"]
-    tags = tags_of(comments)
-    assert (tags.title, tags.album, tags.date, tags.number) == (
-        "Allegro",
-        "Brandenburgische Konzerte",
-        "1982",
-        3,
-    )
-    assert tags.genres == ["Classical", "Baroque"]
-    assert tags.credits == [
-        ("artist", "Johann Sebastian Bach"),
-        ("artist", "Trevor Pinnock"),
-        ("composer", "Johann Sebastian Bach"),
-        ("performer", "The English Concert"),
-        ("performer", "Trevor Pinnock"),
-    ]
-
-
-def test_mp4_tags() -> None:
-    atoms = mutagen.mp4.MP4Tags()
-    atoms["\xa9nam"] = ["Kryptonite"]
-    atoms["\xa9alb"] = ["The Better Life"]
-    atoms["\xa9day"] = ["2000"]
-    atoms["\xa9gen"] = ["Alternative Rock"]
-    atoms["\xa9ART"] = ["3 Doors Down"]
-    atoms["trkn"] = [(1, 11)]
-    atoms["disk"] = [(2, 2)]
-    atoms["----:com.apple.iTunes:MusicBrainz Album Id"] = [b"abc-123"]
-    atoms["----:com.apple.iTunes:CONDUCTOR"] = [b"Nobody"]
-    tags = tags_of(atoms)
-    assert (tags.title, tags.number, tags.disc) == ("Kryptonite", 1, 2)
-    assert tags.musicbrainz_album_id == "abc-123"
-    assert tags.genres == ["Alternative Rock"]
-    assert tags.credits == [("artist", "3 Doors Down"), ("conductor", "Nobody")]
-
-
-def test_id3_tags() -> None:
-    frames = mutagen.id3.ID3()
-    frames.add(mutagen.id3.TIT2(encoding=3, text=["Glass Of Water"]))
-    frames.add(mutagen.id3.TALB(encoding=3, text=["LeftRightLeftRightLeft"]))
-    frames.add(mutagen.id3.TDRC(encoding=3, text=["2009-05-15"]))
-    frames.add(mutagen.id3.TRCK(encoding=3, text=["1/9"]))
-    frames.add(mutagen.id3.TPOS(encoding=3, text=["1/1"]))
-    frames.add(mutagen.id3.TCON(encoding=3, text=["(17)", "Britpop;Live Performance"]))
-    frames.add(mutagen.id3.TPE1(encoding=3, text=["Coldplay"]))
-    frames.add(mutagen.id3.TPE2(encoding=3, text=["Coldplay"]))
-    frames.add(mutagen.id3.TXXX(encoding=3, desc="PERFORMER", text=["Coldplay"]))
-    tags = tags_of(frames)
-    assert (tags.date, tags.number, tags.disc) == ("2009-05-15", 1, 1)
-    assert tags.genres == ["Rock", "Britpop", "Live Performance"]
-    assert tags.credits == [
-        ("artist", "Coldplay"),
-        ("album_artist", "Coldplay"),
-        ("performer", "Coldplay"),
-    ]
 
 
 def test_scan_records_albums_and_tracks(library: Path, tmp_path: Path) -> None:
@@ -199,12 +73,7 @@ def test_rescan_reads_only_changes(library: Path, tmp_path: Path) -> None:
     db = tmp_path / "music.db"
     run(library, db, exclude=frozenset({Path("Incoming")}))
     reads: list[str] = []
-
-    def counting(path: Path) -> AudioFile:
-        reads.append(path.name)
-        return fake_read(path)
-
-    result = scan(None, db, read=counting)
+    result = scan(None, db, read=counting(reads))
     assert reads == []
     assert all(a.status == "unchanged" for a in result.albums)
 
@@ -214,7 +83,7 @@ def test_rescan_reads_only_changes(library: Path, tmp_path: Path) -> None:
     write(library / ALBUM / "03 Presto.flac", b"p" * 100)
     (library / DISC / "01 Warm Machine.mp3").unlink()
     write(library / DISC / "01 Warm Machine.flac", b"w" * 100)
-    result = scan(None, db, read=counting)
+    result = scan(None, db, read=counting(reads))
     assert sorted(reads) == ["01 Warm Machine.flac", "02 Andante.flac", "03 Presto.flac"]
     by_folder = {a.folder: a for a in result.albums}
     assert by_folder[ALBUM.as_posix()].status == "changed"
@@ -324,14 +193,6 @@ def test_unreadable_folder_keeps_its_albums(library: Path, tmp_path: Path) -> No
     assert query(db, "SELECT COUNT(*) FROM album") == [(3,)]
 
 
-def counting_reader(reads: list[str]):
-    def read(path: Path) -> AudioFile:
-        reads.append(path.name)
-        return fake_read(path)
-
-    return read
-
-
 def test_scan_only_below_given_folders(library: Path, tmp_path: Path) -> None:
     db = tmp_path / "music.db"
     run(library, db, exclude=frozenset({Path("Incoming")}))
@@ -342,7 +203,7 @@ def test_scan_only_below_given_folders(library: Path, tmp_path: Path) -> None:
         p.unlink()
     (library / VARIOUS).rmdir()
     reads: list[str] = []
-    result = scan(None, db, read=counting_reader(reads), only=frozenset({ALBUM.parent}))
+    result = scan(None, db, read=counting(reads), only=frozenset({ALBUM.parent}))
     assert reads == ["01 Aria.flac"]
     assert [a.folder for a in result.albums] == [ALBUM.as_posix(), other.as_posix()]
     assert verdict(result) == (
@@ -382,7 +243,7 @@ def test_renamed_folder_keeps_its_album(library: Path, tmp_path: Path) -> None:
     changed.write_bytes(b"B" * 100)
     os.utime(changed, ns=(1, 1))
     reads: list[str] = []
-    result = scan(None, db, read=counting_reader(reads))
+    result = scan(None, db, read=counting(reads))
     assert reads == ["02 Andante.flac"]
     assert [a.folder for a in result.having("renamed")] == [renamed.as_posix()]
     assert result.having("gone") == []
@@ -405,41 +266,10 @@ def test_renames_do_not_count_as_gone(tmp_path: Path) -> None:
     for name in names:
         (src / name).rename(src / f"{name} [found]")
     reads: list[str] = []
-    result = scan(None, db, read=counting_reader(reads))
+    result = scan(None, db, read=counting(reads))
     assert reads == []
     assert len(result.having("renamed")) == 5
     assert query(db, "SELECT COUNT(*) FROM album WHERE folder LIKE '%[found]'") == [(5,)]
-
-
-def test_find(library: Path, tmp_path: Path) -> None:
-    db = tmp_path / "music.db"
-    write(src_nfd := library / "Frédéric Chopin/Nocturnes (1965)" / "01 Op.9.flac")
-    write(library / "AC-DC/AC-DC – Back in Black (1980)" / "01 Hells Bells.flac")
-    run(library, db, exclude=frozenset({Path("Incoming")}))
-    con = open_readonly(db)
-    try:
-        assert find(con, ["j.", "s.", "bach"]) == [ALBUM.as_posix()]
-        assert find(con, ["AC/DC"]) == ["AC-DC/AC-DC – Back in Black (1980)"]
-        assert find(con, ["Frédéric", "nocturnes"]) == [
-            nfc(src_nfd.parent.relative_to(library).as_posix())
-        ]
-        assert find(con, ["SCIENCE", "things", "found"]) == [DISC.as_posix()]
-        assert find(con, ["bach", "goldberg"]) == []
-    finally:
-        con.close()
-
-
-def test_find_command(
-    library: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    db = tmp_path / "music.db"
-    run(library, db, exclude=frozenset({Path("Incoming")}))
-    assert main(["--db", str(db), "find", "forum", "west"]) == 0
-    assert capsys.readouterr().out == f"{VARIOUS.as_posix()}\n"
-    assert main(["--db", str(db), "find", "nothing", "here"]) == 1
-    assert capsys.readouterr().out == ""
-    assert main(["--db", str(tmp_path / "none.db"), "find", "bach"]) == 2
-    assert not (tmp_path / "none.db").exists()
 
 
 def tagged_reader(album: str, reads: list[str] | None = None, mbid: str | None = None):
@@ -455,56 +285,6 @@ def tagged_reader(album: str, reads: list[str] | None = None, mbid: str | None =
         return audio
 
     return read
-
-
-def test_parse_path_takes_markers_from_every_folder() -> None:
-    info = parse_path(
-        Path(
-            "Frédéric Chopin/Frédéric Chopin – The Chopin Collection (1991) [ripped] "
-            "[owned] {musicbrainz-f5845f45-9d74-47c9-b819-43ba4cc51c9f}/CD 1"
-        )
-    )
-    assert info.markers == ("ripped", "owned")
-    assert (info.year, info.musicbrainz_id) == (
-        1991,
-        "f5845f45-9d74-47c9-b819-43ba4cc51c9f",
-    )
-    info = parse_path(
-        Path("The Doors/Box (2012) [hires] [found]/Full Circle (1972) [found]")
-    )
-    assert (info.title, info.year, info.markers) == (
-        "Full Circle",
-        1972,
-        ("hires", "found"),
-    )
-
-
-def test_group_albums() -> None:
-    def tags(album: str | None, mb: str | None = None) -> FolderTags:
-        return FolderTags(album, mb)
-
-    folders = {
-        Path("A/Live (1990)/CD 1"): tags("Live"),
-        Path("A/Live (1990)/CD 2"): tags(None),
-        Path("B/Set/Set – Disc 01"): tags("Set"),
-        Path("B/Set/Set – Disc 02"): tags("Set"),
-        Path("C/Box/First"): tags("First"),
-        Path("C/Box/Second"): tags("Second"),
-        Path("D/Pair/One"): tags("Same", "id-1"),
-        Path("D/Pair/Two"): tags("Same", "id-2"),
-        Path("E/Lonely/Part"): tags("Lonely"),
-        Path("F/Mixed"): tags("Mixed"),
-        Path("F/Mixed/Bonus"): tags("Mixed"),
-        Path("G/Album"): tags("Album"),
-    }
-    album = group_albums(folders)
-    assert album[Path("A/Live (1990)/CD 2")] == Path("A/Live (1990)")
-    assert album[Path("B/Set/Set – Disc 02")] == Path("B/Set")
-    assert album[Path("C/Box/Second")] == Path("C/Box/Second")
-    assert album[Path("D/Pair/Two")] == Path("D/Pair/Two")
-    assert album[Path("E/Lonely/Part")] == Path("E/Lonely/Part")
-    assert album[Path("F/Mixed/Bonus")] == Path("F/Mixed/Bonus")
-    assert album[Path("G/Album")] == Path("G/Album")
 
 
 LIVE = Path("Band/Band – Live (1990) [ripped] [owned]")
@@ -526,7 +306,7 @@ def test_disc_folders_are_one_album(tmp_path: Path) -> None:
         (1990, "owned ripped")
     ]
     reads: list[str] = []
-    result = scan(None, db, read=counting_reader(reads))
+    result = scan(None, db, read=counting(reads))
     assert reads == []
     assert [a.status for a in result.albums] == ["unchanged"]
 
@@ -595,7 +375,7 @@ def test_renamed_disc_album_keeps_its_row(tmp_path: Path) -> None:
     vinyl = LIVE.parent / f"{LIVE.name} [vinyl]"
     (src / LIVE).rename(src / vinyl)
     reads: list[str] = []
-    result = scan(None, db, read=counting_reader(reads))
+    result = scan(None, db, read=counting(reads))
     assert reads == []
     assert [(a.status, a.renamed_from) for a in result.albums] == [
         ("renamed", LIVE.as_posix())
@@ -650,3 +430,22 @@ def test_discs_recorded_apart_are_merged(tmp_path: Path) -> None:
     ]
     assert verdict(result).startswith("1 album with 2 tracks recorded; 1 new")
     assert query(db, "SELECT folder, tracks FROM album_overview") == [(box.as_posix(), 2)]
+
+
+def test_scan_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    audio, db = Path(__file__).parent / "audio", tmp_path / "x.db"
+    album = tmp_path / "music/Band/Album"
+    write(album / "01 A.flac", (audio / "flac.flac").read_bytes())
+    args = ["--db", str(db), "scan", str(tmp_path / "music")]
+    assert main([*args, "-n"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(
+        "dry run, nothing written: 1 album with 1 track recorded; 1 new"
+    )
+    assert not db.exists()
+    assert main(args) == 0
+    assert capsys.readouterr().out.endswith(f"0 gone; inventory in {db}\n")
+    write(album / "02 B.flac", b"bad")
+    assert main(["--db", str(db), "scan"]) == 1
+    assert "1 changed, 0 gone; 1 with errors" in capsys.readouterr().out
+    assert main(["--db", str(db), "scan", str(tmp_path / "nowhere")]) == 2

@@ -84,6 +84,98 @@ def id3(tags: dict[str, str]) -> mutagen.id3.ID3:
     return frames
 
 
+def test_vorbis_tags() -> None:
+    comments = VCommentDict()
+    comments["title"] = ["Allegro"]
+    comments["album"] = ["Brandenburgische Konzerte"]
+    comments["date"] = ["1982"]
+    comments["tracknumber"] = ["03"]
+    comments["genre"] = ["Classical;Baroque", "Baroque"]
+    comments["artist"] = ["Johann Sebastian Bach; Trevor Pinnock"]
+    comments["composer"] = ["Johann Sebastian Bach"]
+    comments["performer"] = ["The English Concert", "Trevor Pinnock"]
+    tags = tags_of(comments)
+    assert (tags.title, tags.album, tags.date, tags.number) == (
+        "Allegro",
+        "Brandenburgische Konzerte",
+        "1982",
+        3,
+    )
+    assert tags.genres == ["Classical", "Baroque"]
+    assert tags.credits == [
+        ("artist", "Johann Sebastian Bach"),
+        ("artist", "Trevor Pinnock"),
+        ("composer", "Johann Sebastian Bach"),
+        ("performer", "The English Concert"),
+        ("performer", "Trevor Pinnock"),
+    ]
+
+
+def test_mp4_tags() -> None:
+    atoms = mutagen.mp4.MP4Tags()
+    atoms["\xa9nam"] = ["Kryptonite"]
+    atoms["\xa9alb"] = ["The Better Life"]
+    atoms["\xa9day"] = ["2000"]
+    atoms["\xa9gen"] = ["Alternative Rock"]
+    atoms["\xa9ART"] = ["3 Doors Down"]
+    atoms["trkn"] = [(1, 11)]
+    atoms["disk"] = [(2, 2)]
+    atoms["----:com.apple.iTunes:MusicBrainz Album Id"] = [b"abc-123"]
+    atoms["----:com.apple.iTunes:CONDUCTOR"] = [b"Nobody"]
+    tags = tags_of(atoms)
+    assert (tags.title, tags.number, tags.disc) == ("Kryptonite", 1, 2)
+    assert tags.musicbrainz_album_id == "abc-123"
+    assert tags.genres == ["Alternative Rock"]
+    assert tags.credits == [("artist", "3 Doors Down"), ("conductor", "Nobody")]
+
+
+def test_id3_tags() -> None:
+    frames = mutagen.id3.ID3()
+    frames.add(mutagen.id3.TIT2(encoding=3, text=["Glass Of Water"]))
+    frames.add(mutagen.id3.TALB(encoding=3, text=["LeftRightLeftRightLeft"]))
+    frames.add(mutagen.id3.TDRC(encoding=3, text=["2009-05-15"]))
+    frames.add(mutagen.id3.TRCK(encoding=3, text=["1/9"]))
+    frames.add(mutagen.id3.TPOS(encoding=3, text=["1/1"]))
+    frames.add(mutagen.id3.TCON(encoding=3, text=["(17)", "Britpop;Live Performance"]))
+    frames.add(mutagen.id3.TPE1(encoding=3, text=["Coldplay"]))
+    frames.add(mutagen.id3.TPE2(encoding=3, text=["Coldplay"]))
+    frames.add(mutagen.id3.TXXX(encoding=3, desc="PERFORMER", text=["Coldplay"]))
+    tags = tags_of(frames)
+    assert (tags.date, tags.number, tags.disc) == ("2009-05-15", 1, 1)
+    assert tags.genres == ["Rock", "Britpop", "Live Performance"]
+    assert tags.credits == [
+        ("artist", "Coldplay"),
+        ("album_artist", "Coldplay"),
+        ("performer", "Coldplay"),
+    ]
+
+
+def test_values_of_tags() -> None:
+    comments = VCommentDict()
+    comments["title"] = ["I. Moderato; Allegro"]
+    comments["album"] = ["Songs; Dances"]
+    comments["album artist"] = ["One; Two"]
+    comments["year"] = ["1972"]
+    comments["tracknumber"] = ["20240101202401012024"]
+    tags = tags_of(comments)
+    assert (tags.title, tags.album) == ("I. Moderato; Allegro", "Songs; Dances")
+    assert tags.credits == [("album_artist", "One"), ("album_artist", "Two")]
+    assert (tags.date, tags.number) == ("1972", None)
+    comments["albumartist"] = ["Three"]
+    comments["date"] = ["1971"]
+    assert tags_of(comments).credits == [("album_artist", "Three")]
+    assert tags_of(comments).date == "1971"
+
+    atoms = mutagen.mp4.MP4Tags()
+    atoms["----:com.apple.iTunes:ALBUM ARTIST"] = [b"One"]
+    assert tags_of(atoms).credits == [("album_artist", "One")]
+    frames = mutagen.id3.ID3()
+    frames.add(mutagen.id3.TXXX(encoding=3, desc="ALBUM ARTIST", text=["One"]))
+    frames.add(mutagen.id3.TIT2(encoding=3, text=["x\udcff"]))
+    assert tags_of(frames).credits == [("album_artist", "One")]
+    assert tags_of(frames).title == "x?"
+
+
 @pytest.mark.parametrize("container", [vorbis, mp4, id3])
 def test_free_tags_are_the_same_in_every_format(container) -> None:
     for tags in (
