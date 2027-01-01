@@ -90,7 +90,7 @@ class Writer:
             )
         album_id = self.album_id(scan.folder)
         for f in scan.files:
-            if f.status != "unchanged":
+            if f.status not in ("unchanged", "unread"):
                 self.write_track(album_id, f)
             elif f.recorded and (f.recorded.album, f.recorded.file) != (
                 scan.folder,

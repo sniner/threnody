@@ -1,12 +1,14 @@
 """Command line interface."""
 
 import argparse
+import contextlib
 import logging
+import sqlite3
 import sys
 from pathlib import Path
 
 from . import __version__
-from .db import DbError, get_meta, open_readonly
+from .db import DbError, get_meta, open_readonly, unusable
 from .lookup import find, fold
 from .scan import Refusal, scan, verdict
 
@@ -50,6 +52,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def positive(text: str) -> int:
+    number = int(text) if text.isdecimal() else 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{text}: has to be a number of 1 or more")
+    return number
+
+
 def add_scan(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     p = commands.add_parser(
         "scan",
@@ -75,7 +84,7 @@ def add_scan(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
     p.add_argument(
         "-j",
         "--jobs",
-        type=int,
+        type=positive,
         default=4,
         help="albums read in parallel (default: 4)",
     )
@@ -125,7 +134,7 @@ def run_scan(args: argparse.Namespace) -> int:
         result = scan(
             args.source,
             args.db,
-            jobs=max(1, args.jobs),
+            jobs=args.jobs,
             dry_run=args.dry_run,
             allow_missing=args.allow_missing,
             exclude=frozenset(args.exclude),
@@ -151,15 +160,15 @@ def run_find(db: Path, words: list[str]) -> int:
         log.error("%s: no letters or digits to look for", " ".join(words))
         return 2
     try:
-        con = open_readonly(db)
+        with contextlib.closing(open_readonly(db)) as con:
+            hits = find(con, words)
+            scanned = get_meta(con, "scanned")
     except DbError as e:
         log.error("%s", e)
         return 2
-    try:
-        hits = find(con, words)
-        scanned = get_meta(con, "scanned")
-    finally:
-        con.close()
+    except sqlite3.DatabaseError as e:
+        log.error("%s", unusable(db, e))
+        return 2
     for folder in hits:
         print(folder)
     if not hits:

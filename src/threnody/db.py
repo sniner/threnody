@@ -203,9 +203,15 @@ def open_db(path: Path | None) -> sqlite3.Connection:
             return con
     except sqlite3.DatabaseError as e:
         con.close()
-        raise DbError(f"{path}: cannot use it as a threnody database ({e})") from e
+        raise unusable(path, e) from e
     check_format(con, path)
     return con
+
+
+def unusable(path: Path | None, e: sqlite3.DatabaseError) -> DbError:
+    if getattr(e, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:
+        return DbError(f"{path}: another program is writing to it, try again later")
+    return DbError(f"{path}: cannot use it as a threnody database ({e})")
 
 
 def open_copy(path: Path) -> sqlite3.Connection:
@@ -234,19 +240,26 @@ def open_readonly(path: Path) -> sqlite3.Connection:
         raise DbError(
             f"{path}: no such inventory, build it with: threnody --db {path} scan SOURCE"
         )
-    con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.OperationalError as e:
+        raise DbError(f"{path}: cannot open it, check its permissions ({e})") from e
     check_format(con, path)
     return con
 
 
 def check_format(con: sqlite3.Connection, path: Path | None) -> None:
+    """Raise DbError and close con if it is not an inventory this version can read."""
     try:
         fmt = get_meta(con, "format")
     except sqlite3.DatabaseError as e:
-        raise DbError(f"{path}: cannot use it as a threnody database ({e})") from e
+        con.close()
+        raise unusable(path, e) from e
     if fmt is None or not fmt.isdigit():
+        con.close()
         raise DbError(f"{path}: not a threnody database, choose another file")
     if int(fmt) > FORMAT:
+        con.close()
         raise DbError(f"{path}: written by a newer threnody, upgrade threnody")
 
 
@@ -260,8 +273,21 @@ def set_meta(con: sqlite3.Connection, key: str, value: str) -> None:
 
 
 def get_exclude(con: sqlite3.Connection) -> frozenset[Path] | None:
+    """The folders saved with the first scan, None if there was none. Users edit them
+    by hand."""
     raw = get_meta(con, "exclude")
-    return None if raw is None else frozenset(Path(p) for p in json.loads(raw))
+    if raw is None:
+        return None
+    try:
+        folders = json.loads(raw)
+    except ValueError:
+        folders = None
+    if not isinstance(folders, list) or not all(isinstance(f, str) for f in folders):
+        raise DbError(
+            "the value of meta.exclude in the database is not a JSON list such as "
+            '["Incoming", "Various/Radio"], correct it with sqlite3'
+        )
+    return frozenset(map(Path, folders))
 
 
 def set_exclude(con: sqlite3.Connection, exclude: frozenset[Path]) -> None:
@@ -300,12 +326,13 @@ class RecordedTrack:
     # Relative to the album folder: "01 Intro.flac", or "CD 1/01 Intro.flac" for
     # an album made of disc folders.
     file: str
-    # -1 for a file whose tags could not be read: it matches no file, so every
-    # scan reads it again, also after a fix on the server that keeps size and time.
     size: int
     mtime_ns: int
     album_tag: str | None
     musicbrainz_album_id: str | None
+    # The tags could not be read. Every scan tries again, as the file may have been
+    # repaired on the server without a change of size and time.
+    failed: bool
     # Recorded by a threnody that took other values from the tags: read it again.
     outdated: bool
 
@@ -317,14 +344,15 @@ class RecordedTrack:
 
 def recorded_tracks(con: sqlite3.Connection) -> list[RecordedTrack]:
     rows = con.execute(
-        "SELECT t.id, al.folder, t.file, "
-        "CASE WHEN t.error IS NULL THEN t.size ELSE -1 END, "
-        "CASE WHEN t.error IS NULL THEN t.mtime_ns ELSE -1 END, "
-        "t.album_tag, t.musicbrainz_album_id, t.reader < ? "
+        "SELECT t.id, al.folder, t.file, t.size, t.mtime_ns, t.album_tag, "
+        "t.musicbrainz_album_id, t.error IS NOT NULL, t.reader < ? "
         "FROM track t JOIN album al ON al.id = t.album_id",
         (READER,),
     )
-    return [RecordedTrack(*row) for row in rows]
+    return [
+        RecordedTrack(*values, failed=bool(failed), outdated=bool(outdated))
+        for *values, failed, outdated in rows
+    ]
 
 
 def recorded_albums(con: sqlite3.Connection) -> list[str]:

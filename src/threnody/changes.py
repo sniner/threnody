@@ -16,7 +16,8 @@ class FileScan:
     name: str
     size: int
     mtime_ns: int
-    # new, changed, unchanged, or reread: the same file, recorded by an older threnody.
+    # new, changed, unchanged, reread: the same file, recorded by an older threnody or
+    # with an error that is still there, or unread: the file cannot be accessed.
     status: str
     # The track this file was recorded as, also when its folder was renamed since.
     recorded: RecordedTrack | None = None
@@ -43,7 +44,7 @@ class FolderScan:
         for f in self.files:
             if f.audio is not None:
                 album, mb = f.audio.tags.album, f.audio.tags.musicbrainz_album_id
-            elif f.recorded is not None and f.status == "unchanged":
+            elif f.recorded is not None and f.status in ("unchanged", "unread"):
                 album, mb = f.recorded.album_tag, f.recorded.musicbrainz_album_id
             else:
                 continue
@@ -126,7 +127,8 @@ def assemble(
             f.file = (scan.folder.relative_to(album) / f.name).as_posix()
             entry.files.append(f)
             if f.error:
-                entry.errors.append(f"{f.file}: cannot read the tags: {f.error}")
+                what = "this file" if f.status == "unread" else "the tags"
+                entry.errors.append(f"{f.file}: cannot read {what}: {f.error}")
     rest = compare(albums, recorded, recorded_albums, unseen)
     errors = [
         AlbumScan(f.folder.as_posix(), "error", errors=[failure(f)]) for f in failed

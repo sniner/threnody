@@ -38,7 +38,10 @@ class LibraryError(Exception):
 
 
 def is_skipped(name: str) -> bool:
-    return name.startswith(".") or name in SKIP_NAMES
+    """Whether a file or folder is hidden or belongs to the NAS. Three dots are the
+    beginning of a title: "...And Justice for All"."""
+    hidden = name.startswith(".") and not name.startswith("...")
+    return hidden or name in SKIP_NAMES
 
 
 def is_audio(name: str) -> bool:
@@ -89,7 +92,8 @@ def find_audio_folders(
     Paths in the result, in exclude and in only are relative to root; with only,
     the search covers just those folders. Which of the folders are albums is up to
     group_albums. A folder that cannot be read is listed in Discovery.unreadable
-    rather than raising; the caller must not treat albums below it as gone.
+    rather than raising; the caller must not treat albums below it as gone. So is a
+    folder whose own name or that of an audio file in it is not valid UTF-8.
 
     Path.walk tells files from folders without a stat per entry, which matters on
     a network share; the only stat per file is the one the scan makes for size and
@@ -104,14 +108,21 @@ def find_audio_folders(
     for start in sorted(only) or [Path()]:
         for folder, dirnames, filenames in (root / start).walk(on_error=on_error):
             rel = folder.relative_to(root)
-            if any(not is_text(n) for n in [*dirnames, *filenames] if not is_skipped(n)):
-                found.unreadable[rel] = "a name in it is not valid UTF-8, rename it"
+            audio = sorted(f for f in filenames if not is_skipped(f) and is_audio(f))
+            if folder != root and not all(map(is_text, audio)):
+                # Its subfolders are left out as well: whether they are albums of their
+                # own depends on the files here.
+                found.unreadable[rel] = (
+                    "the name of an audio file in it is not valid UTF-8, rename the file"
+                )
                 dirnames.clear()
                 continue
             dirnames[:] = sorted(
                 d for d in dirnames if not is_skipped(d) and rel / d not in exclude
             )
-            audio = sorted(f for f in filenames if not is_skipped(f) and is_audio(f))
+            for name in [d for d in dirnames if not is_text(d)]:
+                found.unreadable[rel / name] = "its name is not valid UTF-8, rename it"
+                dirnames.remove(name)
             found.note_ignored(root, rel, filenames)
             if folder == root:
                 found.loose = len(audio)
@@ -180,8 +191,9 @@ def resolve_only(
     The folders in only are relative to root or absolute paths inside it; the result
     is relative to root and named as listed. A folder with audio files below an album
     folder is widened to the folder above it: group_albums has to see the files there
-    and the other folders to tell whether they are the discs of one album. exclude has
-    folders as listed_folder returns them.
+    and the other folders to tell whether they are the discs of one album. A folder
+    inside another one of the result is left out. exclude has folders as listed_folder
+    returns them.
 
     Raises LibraryError for a folder that does not exist, is excluded or is root
     itself.
@@ -202,7 +214,7 @@ def resolve_only(
                 wide,
             )
         result.add(wide)
-    return frozenset(result)
+    return frozenset(p for p in result if result.isdisjoint(p.parents))
 
 
 def widened(root: Path, rel: Path) -> Path:

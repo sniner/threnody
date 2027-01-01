@@ -11,6 +11,21 @@ Format: [Keep a Changelog](https://keepachangelog.com)
   a folder is now widened to the folder above it, like the other disc folders
 - **`scan --exclude`** with one disc of an album moved the recorded tracks of that disc to a wrong
   folder. Files that are gone from the other discs stayed recorded
+- **`scan --only`** with a SOURCE other than the saved one replaced it, so the next scan found nearly
+  all albums gone. Now the saved one is kept, and another SOURCE is refused if the saved one is there
+- **Broken links** and other files that cannot be accessed kept the whole album from being recorded.
+  Now only the file is left out, with a warning
+- **Unreadable files**: an album with one counted as changed in every scan
+- **Names that are not UTF-8**: one such name, even of a text file, left out everything in its folder
+  and below it. Now this is only so for an audio file, and a folder is left out on its own
+- **Names with three dots at the beginning**, such as `...And Justice for All`, were skipped as hidden
+- **SOURCE** given with `..` was saved that way, and absolute paths for `--only` and `--exclude` were
+  refused after that
+- **`find`** ended with an error if the database could not be opened. While another program writes to
+  it, the message says so
+- **Excluded folders**: a value that was edited by hand and is not valid ended the scan with an error.
+  Now a message says what it has to look like
+- **`scan --jobs`** took 0 and negative numbers as 1. Now they are refused
 
 ## [0.2.0] - 2026-12-29
 

@@ -70,7 +70,9 @@ class ScanResult:
 
     @property
     def tracks(self) -> int:
-        return sum(len(a.files) for a in self.albums if a.status in PRESENT)
+        """The number of tracks recorded for the albums looked at."""
+        files = (f for a in self.albums if a.status in PRESENT for f in a.files)
+        return sum(f.status != "unread" or f.recorded is not None for f in files)
 
 
 @dataclass
@@ -92,28 +94,39 @@ def scan_folder(
     scan; recorded holds the tracks by their path, recorded_as is the folder this
     one was recorded as."""
     scan = FolderScan(rel, recorded_as)
-    folder = ctx.source / rel
-    try:
-        for name in names:
-            st = (folder / name).stat()
-            rec = recorded.get(f"{recorded_as}/{name}")
-            entry = FileScan(name, st.st_size, st.st_mtime_ns, "unchanged", rec)
-            if rec is None:
-                entry.status = "new"
-            elif (rec.size, rec.mtime_ns) != (st.st_size, st.st_mtime_ns):
-                entry.status = "changed"
-            elif rec.outdated:
-                entry.status = "reread"
-            if entry.status != "unchanged":
-                log.debug("reading %s", folder / name)
-                try:
-                    entry.audio = ctx.read(folder / name)
-                except TagError as e:
-                    entry.error = str(e)
-            scan.files.append(entry)
-    except OSError as e:
-        scan.error = e.strerror or str(e)
+    for name in names:
+        rec = recorded.get(f"{recorded_as}/{name}")
+        scan.files.append(scan_file(ctx, ctx.source / rel / name, rec))
+    if all(f.status == "unread" for f in scan.files):
+        scan.error = scan.files[0].error
     return scan
+
+
+def scan_file(ctx: Context, path: Path, recorded: RecordedTrack | None) -> FileScan:
+    """Read an audio file if it is new or changed since the last scan."""
+    try:
+        st = path.stat()
+    except OSError as e:
+        reason = e.strerror or str(e)
+        return FileScan(path.name, 0, 0, "unread", recorded, error=reason)
+    entry = FileScan(path.name, st.st_size, st.st_mtime_ns, "unchanged", recorded)
+    if recorded is None:
+        entry.status = "new"
+    elif (recorded.size, recorded.mtime_ns) != (entry.size, entry.mtime_ns):
+        entry.status = "changed"
+    elif recorded.outdated or recorded.failed:
+        entry.status = "reread"
+    else:
+        return entry
+    log.debug("reading %s", path)
+    try:
+        entry.audio = ctx.read(path)
+    except TagError as e:
+        entry.error = str(e)
+    else:
+        if recorded is not None and recorded.failed:
+            entry.status = "changed"
+    return entry
 
 
 def scan_all(
@@ -235,7 +248,9 @@ def check_gone(
         )
 
 
-def resolve_source(source: Path | None, recorded: str | None) -> Path:
+def resolve_source(source: Path | None, recorded: str | None, only: bool) -> Path:
+    """Return the library to scan as an absolute path; only says whether the scan is
+    limited to some of its folders."""
     if source is None:
         if recorded is None:
             raise Refusal(
@@ -245,8 +260,16 @@ def resolve_source(source: Path | None, recorded: str | None) -> Path:
         log.info("scanning %s, the source recorded in the database", source)
     if not source.is_dir():
         raise Refusal(f"{source}: no such directory, check that the share is mounted")
-    # Saved in the database, so it has to be valid from every folder.
-    return source.absolute()
+    # On another computer the library may be mounted elsewhere, so a recorded source
+    # that is not there says nothing.
+    if only and recorded and Path(recorded).is_dir() and not source.samefile(recorded):
+        raise Refusal(
+            f"{source}: not the source of this inventory, which is {recorded}; give "
+            "--only folders of that one, or use another database"
+        )
+    # Saved in the database, so it has to be valid from every folder. absolute keeps
+    # "..", and only resolve removes it correctly if there are links.
+    return source.resolve() if ".." in source.parts else source.absolute()
 
 
 def resolve_exclude(
@@ -312,7 +335,7 @@ def scan(
     started = datetime.datetime.now()
     try:
         with contextlib.closing(open_for_scan(db_path, dry_run)) as con:
-            source = resolve_source(source, get_meta(con, "source"))
+            source = resolve_source(source, get_meta(con, "source"), bool(only))
             saved = get_exclude(con)
         exclude = resolve_exclude(source, exclude, saved or frozenset())
         try:
@@ -348,7 +371,8 @@ def record_scan(
     to save for later scans, None to keep those saved."""
     if int(get_meta(con, "format") or FORMAT) < 2:
         Writer(con, ctx.today).refresh_all()
-    set_meta(con, "source", str(ctx.source))
+    if not result.only or get_meta(con, "source") is None:
+        set_meta(con, "source", str(ctx.source))
     set_meta(con, "format", str(FORMAT))
     if exclude is not None:
         set_exclude(con, exclude)

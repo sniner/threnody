@@ -84,7 +84,12 @@ threnody --db ~/music.db scan
 
 `--exclude` on a later scan adds folders for that scan only. The saved folders
 are in the `meta` table under `exclude`, as a JSON list; edit them with
-`sqlite3`. A scan stops if a saved folder does not exist in SOURCE.
+`sqlite3`. A scan stops if a saved folder does not exist in SOURCE. Albums that
+are already recorded stay as they are when their folder is excluded later.
+
+A later scan with another SOURCE, for example where the library is mounted on
+another computer, saves that one instead. A scan with `--only` does not change the
+saved SOURCE, and stops if it is given a different one while the saved one is there.
 
 ## Which folders are albums
 
@@ -120,9 +125,10 @@ Audio files are those with the suffix `.flac`, `.m4a`, `.mp3`, `.dsf`, `.dff`,
 `.ogg`, `.opus`, `.wav`, `.aif` or `.aiff`. The scan mentions how many files it saw
 of other music formats, such as `.wv` or `.ape`, and does not record them. The same
 goes for audio files directly in SOURCE, which belong to no album, and for links to
-folders, which it does not follow. Hidden files, NAS housekeeping
+folders, which it does not follow. Hidden files and folders, NAS housekeeping
 folders (`@eaDir`, `#recycle`, ...) and the folders given with `--exclude` are
-skipped.
+skipped. A name that begins with three dots, such as `...And Justice for All`, does
+not count as hidden.
 
 ## What is recorded
 
@@ -198,6 +204,8 @@ removed on purpose.
 
 A file whose tags cannot be read is still recorded with its name, size and
 suffix, the scan reports it as a warning, and every later scan tries it again.
+A file that cannot be accessed at all, such as a broken link, is reported too. It is
+not recorded, or stays as it is recorded from an earlier scan.
 
 ## Use in Python
 

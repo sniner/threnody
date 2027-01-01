@@ -203,14 +203,156 @@ def test_damaged_files_do_not_end_the_scan(src: Path, tmp_path: Path) -> None:
     ]
 
 
-def test_folder_with_a_name_that_is_not_utf8(src: Path) -> None:
+def test_names_that_are_not_utf8(src: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Not every file system takes such names, so a tilde stands for a bad byte.
+    monkeypatch.setattr("threnody.library.is_text", lambda name: "~" not in name)
+    write(src / "notes ~.txt")
+    write(src / "01 ~.flac")
+    write(src / "Neil Young/scan ~.jpg")
+    write(src / "A/B/01 ~.flac")
+    write(src / "A/B/CD 1/01 A.flac")
+    write(src / "A/C ~/01 A.flac")
+    found = find_audio_folders(src)
+    assert list(found.folders) == [Path("Incoming/Demo"), HARVEST]
+    assert list(found.unreadable) == [Path("A/C ~"), Path("A/B")]
+    assert all("UTF-8" in reason for reason in found.unreadable.values())
+
+
+def test_name_that_is_not_utf8_on_disk(src: Path) -> None:
     try:
         write(src / "A/B" / os.fsdecode(b"01 \xff.flac"))
     except OSError:
         pytest.skip("this file system only takes UTF-8 names")
-    found = find_audio_folders(src)
-    assert "UTF-8" in found.unreadable[Path("A/B")]
-    assert HARVEST in found.folders
+    assert "UTF-8" in find_audio_folders(src).unreadable[Path("A/B")]
+
+
+def test_names_beginning_with_dots(src: Path) -> None:
+    write(src / "Metallica/...And Justice for All (1988)/01 Blackened.flac")
+    write(src / ".Trash/Old/01 A.flac")
+    found = find_audio_folders(src).folders
+    assert Path("Metallica/...And Justice for All (1988)") in found
+    assert len(found) == 3
+
+
+def test_file_that_cannot_be_accessed(src: Path, tmp_path: Path) -> None:
+    db, album = tmp_path / "x.db", src / HARVEST
+    write(album / "02 Alabama.flac")
+    (album / "03 Gone.flac").symlink_to(tmp_path / "nowhere")
+    result = scan(src, db, read=fake_read)
+    assert [a.errors for a in result.errors] == [
+        ["03 Gone.flac: cannot read this file: No such file or directory"]
+    ]
+    assert result.tracks == 3
+    assert files(db, HARVEST) == ["01 Out.flac", "02 Alabama.flac"]
+    # A file that was recorded stays so, and the rest of the album is updated.
+    (album / "01 Out.flac").unlink()
+    (album / "01 Out.flac").symlink_to(tmp_path / "nowhere")
+    write(album / "04 Words.flac")
+    result = scan(None, db, read=fake_read)
+    assert [(a.status, a.counts()) for a in result.errors] == [("changed", "1 new")]
+    assert files(db, HARVEST) == ["01 Out.flac", "02 Alabama.flac", "04 Words.flac"]
+
+
+def files(db: Path, album: Path) -> list[str]:
+    sql = "SELECT folder, file FROM track t JOIN album a ON a.id = t.album_id ORDER BY 2"
+    return [file for folder, file in query(db, sql) if folder == album.as_posix()]
+
+
+def test_folder_whose_files_cannot_be_accessed(src: Path, tmp_path: Path) -> None:
+    db = tmp_path / "x.db"
+    scan(src, db, read=fake_read)
+    (src / HARVEST / "01 Out.flac").unlink()
+    (src / HARVEST / "01 Out.flac").symlink_to(tmp_path / "nowhere")
+    (src / "A/B").mkdir(parents=True)
+    (src / "A/B/01 A.flac").symlink_to(tmp_path / "nowhere")
+    result = scan(None, db, read=fake_read)
+    assert [a.folder for a in result.having("error")] == ["A/B", HARVEST.as_posix()]
+    assert albums(db) == ["Incoming/Demo", HARVEST.as_posix()]
+
+
+def test_file_that_stays_unreadable_is_no_change(src: Path, tmp_path: Path) -> None:
+    db = tmp_path / "x.db"
+    write(src / HARVEST / "02 Bad.flac", b"bad")
+    scan(src, db, read=fake_read)
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE album SET scanned = '2000-01-01'")
+    con.close()
+    result = scan(None, db, read=fake_read)
+    assert {a.status for a in result.albums} == {"unchanged"}
+    assert len(result.errors) == 1
+    assert query(db, "SELECT DISTINCT scanned FROM album") == [("2000-01-01",)]
+
+
+def test_only_with_another_source(src: Path, tmp_path: Path) -> None:
+    db, only = tmp_path / "x.db", frozenset({Path("Harvest (1972)")})
+    scan(src, db, read=fake_read)
+    with pytest.raises(Refusal, match="--only"):
+        scan(src / "Neil Young", db, read=fake_read, only=only)
+    # The same library can be mounted elsewhere on another computer.
+    moved = src.rename(tmp_path / "mounted")
+    result = scan(moved, db, read=fake_read, only=frozenset({HARVEST}))
+    assert [a.status for a in result.albums] == ["unchanged"]
+    assert query(db, "SELECT value FROM meta WHERE key = 'source'") == [(str(src),)]
+
+
+def test_source_with_two_dots(
+    src: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, real = tmp_path / "x.db", src.resolve()
+    monkeypatch.chdir(src / "Neil Young")
+    scan(Path(".."), db, read=fake_read)
+    assert query(db, "SELECT value FROM meta WHERE key = 'source'") == [(str(real),)]
+    result = scan(None, db, read=fake_read, only=frozenset({real / "Neil Young"}))
+    assert [a.status for a in result.albums] == ["unchanged"]
+
+
+def test_only_with_a_folder_inside_another(src: Path) -> None:
+    only = [Path("Neil Young"), HARVEST, Path("Incoming")]
+    assert resolve_only(src, only) == {Path("Neil Young"), Path("Incoming")}
+
+
+@pytest.mark.parametrize("value", ["Incoming", '"Incoming"', "[1]", "{}"])
+def test_damaged_exclude_setting(src: Path, tmp_path: Path, value: str) -> None:
+    db = tmp_path / "x.db"
+    scan(src, db, read=fake_read)
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE meta SET value = ? WHERE key = 'exclude'", (value,))
+    con.close()
+    with pytest.raises(Refusal, match="meta.exclude.*JSON list"):
+        scan(None, db, read=fake_read)
+
+
+def test_find_with_an_unusable_database(
+    src: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db = tmp_path / "x.db"
+    scan(src, db, read=fake_read)
+    find = ["--db", str(db), "find", "harvest"]
+    connect = sqlite3.connect
+    other = connect(db, isolation_level=None)
+    other.execute("BEGIN EXCLUSIVE")
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda p, uri=False: connect(p, timeout=0.05, uri=uri)
+    )
+    assert main(find) == 2
+    assert "another program is writing" in caplog.messages[-1]
+    other.close()
+    assert main(find) == 0
+    db.chmod(0)
+    if not os.access(db, os.R_OK):
+        assert main(find) == 2
+        assert "cannot open it" in caplog.messages[-1]
+    db.chmod(0o644)
+
+
+@pytest.mark.parametrize("jobs", ["0", "-3", "x"])
+def test_jobs_has_to_be_a_positive_number(jobs: str) -> None:
+    with pytest.raises(SystemExit) as e:
+        main(["scan", "-j", jobs])
+    assert e.value.code == 2
 
 
 def test_what_is_not_recorded_is_mentioned(
