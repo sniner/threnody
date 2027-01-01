@@ -22,6 +22,8 @@ Format: [Keep a Changelog](https://keepachangelog.com)
   open the inventory after that
 - **Names and paths** are stored in the Unicode form NFC. A library can now be scanned from macOS and
   Linux in turn without files being read again, and names with accents can be used in queries
+- **Artists and genres** whose names differ only in case are shown in the spelling that most tracks
+  have. Before, the one that was read first stayed for good, even if the tags were corrected
 - **Tags that programs name freely**, such as `ORIGINALDATE` or `MUSICBRAINZ_ALBUMID`, are found in
   every spelling and in every format. MP3 files without the usual tag for the year get it from `YEAR`
 

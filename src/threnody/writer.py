@@ -153,14 +153,15 @@ class Writer:
         if f.audio is None:
             return
         self.con.executemany(
-            "INSERT OR IGNORE INTO track_genre (track_id, genre_id) VALUES (?, ?)",
-            [(track_id, self.genres.id_of(g)) for g in f.audio.tags.genres],
+            "INSERT OR IGNORE INTO track_genre (track_id, genre_id, spelling) "
+            "VALUES (?, ?, ?)",
+            [(track_id, self.genres.id_of(g), g) for g in f.audio.tags.genres],
         )
         self.con.executemany(
-            "INSERT OR IGNORE INTO track_credit (track_id, artist_id, role) "
-            "VALUES (?, ?, ?)",
+            "INSERT OR IGNORE INTO track_credit (track_id, artist_id, role, spelling) "
+            "VALUES (?, ?, ?, ?)",
             [
-                (track_id, self.artists.id_of(name), role)
+                (track_id, self.artists.id_of(name), role, name)
                 for role, name in f.audio.tags.credits
             ],
         )

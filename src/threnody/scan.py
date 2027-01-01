@@ -10,6 +10,7 @@ from pathlib import Path
 from .changes import AlbumScan, ScanResult, assemble, find_moves, gone_albums, under
 from .db import (
     DbError,
+    choose_spellings,
     get_exclude,
     get_meta,
     open_copy,
@@ -239,6 +240,7 @@ def scan_into(
         writer.apply(album)
     writer.finish()
     prune_unused(con)
+    choose_spellings(con)
     if text := ignored(discovery):
         log.info("not recorded: %s", text)
     return ScanResult(result, started, only)

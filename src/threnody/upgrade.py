@@ -36,12 +36,26 @@ def add_reader(con: sqlite3.Connection) -> None:
 def store_nfc(con: sqlite3.Connection) -> None:
     for table in USES:
         con.execute(f"ALTER TABLE {table} ADD COLUMN key TEXT NOT NULL DEFAULT ''")
+    for table in ("track_credit", "track_genre"):
+        con.execute(f"ALTER TABLE {table} ADD COLUMN spelling TEXT NOT NULL DEFAULT ''")
+    for table in USES:
+        keep_spellings(con, table)
         merge_names(con, table)
         con.execute(f"CREATE UNIQUE INDEX {table}_key ON {table}(key)")
     convert_paths(con, "album", "folder")
     convert_paths(con, "track", "file")
     if (exclude := get_exclude(con)) is not None:
         set_exclude(con, exclude)
+
+
+def keep_spellings(con: sqlite3.Connection, table: str) -> None:
+    """Record the name of each row with the tracks. It is not always what their tags
+    have, but a scan reads them all again."""
+    user, column = USES[table][-1]
+    con.executemany(
+        f"UPDATE {user} SET spelling = ? WHERE {column} = ?",
+        [(nfc(name), id_) for id_, name in con.execute(f"SELECT id, name FROM {table}")],
+    )
 
 
 def merge_names(con: sqlite3.Connection, table: str) -> None:

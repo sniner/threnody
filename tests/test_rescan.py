@@ -19,6 +19,9 @@ CONTENT = (
     "SELECT folder, marker FROM album_marker JOIN album a ON a.id = album_id ORDER BY 1, 2",
     """SELECT folder, role, artist FROM album_credit JOIN album a ON a.id = album_id
     ORDER BY 1, 2, 3""",
+    "SELECT folder, genre FROM album_genre JOIN album a ON a.id = album_id ORDER BY 1, 2",
+    """SELECT folder, name FROM album a JOIN artist r ON r.id = folder_artist_id
+    ORDER BY 1""",
 )
 ALBUMS = ("P", "Q (1980) [z]", "R")
 FOLDERS = ("CD 1", "CD 2", "Disc 3", "Foo", "Bar (1990) [a]")
@@ -34,7 +37,8 @@ def read(path: Path) -> AudioFile:
             title=f"Track {n}",
             album=album or None,
             date=(None, "1990", "2001")[n % 3],
-            credits=[("artist", f"Artist {n % 4}")],
+            genres=[("Rock", "rock", "ROCK", "Jazz")[n % 4]],
+            credits=[("artist", ("Björk", "BJÖRK", "björk", "a", "A")[n % 5])],
         ),
     )
 
@@ -103,10 +107,21 @@ def test_rescan_equals_new_scan(tmp_path: Path, seed: int) -> None:
 
 
 def content(db: Path, *only: Path) -> list[list[tuple]]:
-    """What is recorded, or the part of it for the albums in the folders of only."""
+    """What is recorded, or the part of it for the albums in the folders of only.
+
+    The spelling of a name depends on the whole library, so a part is compared without
+    regard to case.
+    """
+    rows = [query(db, sql) for sql in CONTENT]
+    if not only:
+        return rows
     return [
-        [r for r in query(db, sql) if not only or under(r[0], only)] for sql in CONTENT
+        sorted(tuple(map(fold, r)) for r in table if under(r[0], only)) for table in rows
     ]
+
+
+def fold(value: object) -> str:
+    return str(value).casefold()
 
 
 def changed_library(root: Path, rnd: random.Random, db: Path) -> Library:

@@ -155,7 +155,9 @@ be scanned from either system. To open a file by its path in the inventory, use
 does not always work.
 
 Artists and genres that differ only in case are recorded once, in the spelling that
-was read first.
+most tracks have. This is also so for a folder artist whose name is in the tags:
+`Chvrches` becomes `CHVRCHES` if the tags have it that way. `spelling` in `track_genre` and `track_credit` has the name as the
+tag of the track has it. So a correction of the tags arrives with the next scan.
 
 An album's title, date and MusicBrainz id are the values most of its tracks
 agree on; a folder whose files have no tags gets them from the folder name, the

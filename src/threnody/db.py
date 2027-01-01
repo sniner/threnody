@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,7 +10,8 @@ from .names import name_key, nfc
 
 # 2: an album may be made of disc folders, track.file is then "CD 1/01 x.flac".
 # 3: track.reader.
-# 4: names and paths in NFC, artist.key and genre.key.
+# 4: names and paths in NFC, artist.key and genre.key, spelling in track_genre and
+#    track_credit.
 # The steps from one to the next are in upgrade.py.
 FORMAT = 4
 
@@ -24,7 +26,7 @@ CREATE TABLE meta (
 );
 
 -- key tells whether two names are the same, whatever their case. NOCASE only knows
--- the letters A to Z.
+-- the letters A to Z. name is the most frequent spelling, see choose_spellings.
 CREATE TABLE artist (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -84,9 +86,11 @@ CREATE TABLE track (
     UNIQUE (album_id, file)
 );
 
+-- spelling is the name as the tag of this track has it.
 CREATE TABLE track_genre (
     track_id INTEGER NOT NULL REFERENCES track(id) ON DELETE CASCADE,
     genre_id INTEGER NOT NULL REFERENCES genre(id),
+    spelling TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (track_id, genre_id)
 );
 
@@ -96,6 +100,7 @@ CREATE TABLE track_credit (
     track_id INTEGER NOT NULL REFERENCES track(id) ON DELETE CASCADE,
     artist_id INTEGER NOT NULL REFERENCES artist(id),
     role TEXT NOT NULL,
+    spelling TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (track_id, artist_id, role)
 );
 
@@ -371,6 +376,34 @@ def recorded_tracks(con: sqlite3.Connection) -> list[RecordedTrack]:
 
 def recorded_albums(con: sqlite3.Connection) -> list[str]:
     return [folder for (folder,) in con.execute("SELECT folder FROM album")]
+
+
+def choose_spellings(con: sqlite3.Connection) -> None:
+    """Give every artist and genre the spelling that most tracks have. If several are
+    equally frequent, it is the one that more album folders have, then the smallest. So
+    it does not depend on which one was read first."""
+    folders = Counter(
+        (artist, folder.partition("/")[0])
+        for artist, folder in con.execute("SELECT folder_artist_id, folder FROM album")
+    )
+    for table, uses in (("artist", "track_credit"), ("genre", "track_genre")):
+        tracks = {
+            (id_, spelling): count
+            for id_, spelling, count in con.execute(
+                f"SELECT {table}_id, spelling, COUNT(DISTINCT track_id) FROM {uses} "
+                f"GROUP BY {table}_id, spelling"
+            )
+        }
+        found = tracks.keys() | (folders.keys() if table == "artist" else set())
+        best: dict[int, tuple[int, int, str]] = {}
+        for id_, spelling in found:
+            named = folders[id_, spelling] if table == "artist" else 0
+            rank = (-tracks.get((id_, spelling), 0), -named, spelling)
+            best[id_] = min(rank, best.get(id_, rank))
+        con.executemany(
+            f"UPDATE {table} SET name = ? WHERE id = ? AND name != ? COLLATE BINARY",
+            [(name, id_, name) for id_, (_, _, name) in best.items()],
+        )
 
 
 def prune_unused(con: sqlite3.Connection) -> None:
