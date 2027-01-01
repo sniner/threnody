@@ -18,6 +18,7 @@ from threnody.library import (
     parse_path,
 )
 from threnody.lookup import find
+from threnody.names import nfc
 from threnody.scan import Refusal, scan, verdict
 from threnody.tags import AudioFile, tags_of
 
@@ -420,7 +421,7 @@ def test_find(library: Path, tmp_path: Path) -> None:
         assert find(con, ["j.", "s.", "bach"]) == [ALBUM.as_posix()]
         assert find(con, ["AC/DC"]) == ["AC-DC/AC-DC – Back in Black (1980)"]
         assert find(con, ["Frédéric", "nocturnes"]) == [
-            src_nfd.parent.relative_to(library).as_posix()
+            nfc(src_nfd.parent.relative_to(library).as_posix())
         ]
         assert find(con, ["SCIENCE", "things", "found"]) == [DISC.as_posix()]
         assert find(con, ["bach", "goldberg"]) == []
@@ -615,27 +616,6 @@ def test_only_on_a_disc_folder_scans_the_album(tmp_path: Path) -> None:
     assert [(a.folder, a.status, a.counts()) for a in result.albums] == [
         (LIVE.as_posix(), "changed", "1 new")
     ]
-
-
-def test_old_database_format_is_upgraded(library: Path, tmp_path: Path) -> None:
-    db = tmp_path / "music.db"
-    run(library, db, exclude=frozenset({Path("Incoming")}))
-    # Format 1 took the markers from the album folder's own name only.
-    con = sqlite3.connect(db)
-    con.execute("UPDATE meta SET value = '1' WHERE key = 'format'")
-    con.execute("DELETE FROM album_marker")
-    con.execute("UPDATE album SET scanned = '2000-01-01'")
-    con.commit()
-    con.close()
-    result = run(None, db)
-    assert all(a.status == "unchanged" for a in result.albums)
-    assert query(db, "SELECT value FROM meta WHERE key = 'format'") == [("3",)]
-    assert query(db, "SELECT markers FROM album_overview ORDER BY folder") == [
-        ("found",),
-        ("owned ripped",),
-        ("ripped",),
-    ]
-    assert query(db, "SELECT DISTINCT scanned FROM album") == [("2000-01-01",)]
 
 
 def test_discs_recorded_apart_are_merged(tmp_path: Path) -> None:

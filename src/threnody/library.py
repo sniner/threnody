@@ -2,22 +2,13 @@
 
 import logging
 import re
-import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# Suffixes of files whose tags threnody can read (Vorbis comments, MP4 atoms, ID3).
-AUDIO_SUFFIXES = frozenset(
-    {".flac", ".m4a", ".mp3", ".dsf", ".dff", ".ogg", ".opus", ".wav", ".aif", ".aiff"}
-)
-
-# Suffixes of music and audio books that are not read.
-OTHER_SUFFIXES = frozenset(
-    {".aac", ".ac3", ".ape", ".dts", ".m4b", ".mka", ".mpc", ".oga", ".ra", ".tak"}
-    | {".tta", ".wma", ".wv"}
-)
+from .formats import AUDIO_SUFFIXES, OTHER_SUFFIXES
+from .names import name_key, nfc
 
 # NAS housekeeping folders (Synology, QNAP) that are not part of any album.
 SKIP_NAMES = frozenset({"@eaDir", "#recycle", "#snapshot", "@Recycle", "lost+found"})
@@ -138,8 +129,8 @@ def is_text(name: str) -> bool:
     return name.isascii() or not any("\ud800" <= c <= "\udfff" for c in name)
 
 
-def nfc(name: str) -> str:
-    return unicodedata.normalize("NFC", name)
+def nfc_path(path: Path) -> Path:
+    return Path(nfc(path.as_posix()))
 
 
 def listed_folder(root: Path, folder: Path) -> Path:
@@ -179,7 +170,7 @@ def listed_name(parent: Path, name: str) -> str | None:
     typed = parent / name
     if not typed.exists():
         return None
-    alike = [n for n in names if nfc(n).casefold() == nfc(name).casefold()]
+    alike = [n for n in names if name_key(n) == name_key(name)]
     return next((n for n in alike if typed.samefile(parent / n)), None)
 
 
@@ -293,8 +284,9 @@ def parse_folder(name: str) -> FolderInfo:
     but older folders are named "Artist (Year) - Title" or "Year - Title", so the
     year is taken from anywhere in the name and the title is what is left once the
     artist, year, markers and id are removed. Tags take precedence over all of
-    this; it is the fallback for files without them.
+    this; it is the fallback for files without them. The result is in NFC.
     """
+    name = nfc(name)
     markers = tuple(m.group(1) for m in MARKER_RE.finditer(name))
     rest = MARKER_RE.sub("", name)
     mb = MUSICBRAINZ_RE.search(rest)

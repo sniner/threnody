@@ -1,35 +1,43 @@
-"""The SQLite inventory: schema, views and the small amount of SQL the scan needs."""
+"""The SQLite inventory: tables, views and the small amount of SQL the scan needs."""
 
 import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
+from .names import name_key, nfc
+
 # 2: an album may be made of disc folders, track.file is then "CD 1/01 x.flac".
 # 3: track.reader.
-FORMAT = 3
+# 4: names and paths in NFC, artist.key and genre.key.
+# The steps from one to the next are in upgrade.py.
+FORMAT = 4
 
 # The version of what threnody takes from the tags. Tracks recorded with a lower one are
 # read again, so raise it when a change to tags.py gives other values for the same file.
-READER = 1
+READER = 2
 
-SCHEMA = """
+TABLES = """
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 
+-- key tells whether two names are the same, whatever their case. NOCASE only knows
+-- the letters A to Z.
 CREATE TABLE artist (
     id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    key TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE genre (
     id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    key TEXT NOT NULL DEFAULT ''
 );
 
--- One row per folder that holds audio files. folder_artist is the top-level
+-- One row per album folder. Names and paths are in NFC. folder_artist is the top-level
 -- folder the album lives in, as named; it is a composer for classical albums
 -- and "Various" for compilations. The credits in the tags are in track_credit.
 CREATE TABLE album (
@@ -91,23 +99,29 @@ CREATE TABLE track_credit (
     PRIMARY KEY (track_id, artist_id, role)
 );
 
+CREATE UNIQUE INDEX artist_key ON artist(key);
+CREATE UNIQUE INDEX genre_key ON genre(key);
 CREATE INDEX track_album ON track(album_id);
 CREATE INDEX track_credit_artist ON track_credit(artist_id, role);
 CREATE INDEX track_genre_genre ON track_genre(genre_id);
+"""
 
-CREATE VIEW album_genre AS
+# Created again by every upgrade, so raise FORMAT to get a change into an existing
+# inventory.
+VIEWS = {
+    "album_genre": """
     SELECT DISTINCT t.album_id, g.id AS genre_id, g.name AS genre
     FROM track t
     JOIN track_genre tg ON tg.track_id = t.id
-    JOIN genre g ON g.id = tg.genre_id;
-
-CREATE VIEW album_credit AS
+    JOIN genre g ON g.id = tg.genre_id
+""",
+    "album_credit": """
     SELECT DISTINCT t.album_id, c.role, a.id AS artist_id, a.name AS artist
     FROM track t
     JOIN track_credit c ON c.track_id = t.id
-    JOIN artist a ON a.id = c.artist_id;
-
-CREATE VIEW album_overview AS
+    JOIN artist a ON a.id = c.artist_id
+""",
+    "album_overview": """
     SELECT al.id, fa.name AS folder_artist, al.title, al.year, al.original_year,
         (SELECT group_concat(genre, '; ') FROM
             (SELECT genre FROM album_genre WHERE album_id = al.id ORDER BY genre)
@@ -136,9 +150,9 @@ CREATE VIEW album_overview AS
     FROM album al
     JOIN artist fa ON fa.id = al.folder_artist_id
     LEFT JOIN track t ON t.album_id = al.id
-    GROUP BY al.id;
-
-CREATE VIEW genre_overview AS
+    GROUP BY al.id
+""",
+    "genre_overview": """
     SELECT g.name AS genre,
         COUNT(DISTINCT t.album_id) AS albums,
         COUNT(t.id) AS tracks,
@@ -147,16 +161,16 @@ CREATE VIEW genre_overview AS
     JOIN track_genre tg ON tg.genre_id = g.id
     JOIN track t ON t.id = tg.track_id
     GROUP BY g.id
-    ORDER BY albums DESC, g.name;
-
-CREATE VIEW decade_overview AS
+    ORDER BY albums DESC, g.name
+""",
+    "decade_overview": """
     SELECT (COALESCE(original_year, year) / 10) * 10 AS decade,
         COUNT(*) AS albums
     FROM album
     GROUP BY decade
-    ORDER BY decade;
-
-CREATE VIEW artist_overview AS
+    ORDER BY decade
+""",
+    "artist_overview": """
     SELECT a.name AS folder_artist,
         COUNT(DISTINCT al.id) AS albums,
         COUNT(t.id) AS tracks,
@@ -170,15 +184,16 @@ CREATE VIEW artist_overview AS
     JOIN album al ON al.folder_artist_id = a.id
     LEFT JOIN track t ON t.album_id = al.id
     GROUP BY a.id
-    ORDER BY albums DESC, a.name;
-
-CREATE VIEW credit_overview AS
+    ORDER BY albums DESC, a.name
+""",
+    "credit_overview": """
     SELECT role, artist,
         COUNT(DISTINCT album_id) AS albums
     FROM album_credit
     GROUP BY role, artist_id
-    ORDER BY role, albums DESC, artist;
-"""
+    ORDER BY role, albums DESC, artist
+""",
+}
 
 
 class DbError(Exception):
@@ -197,7 +212,8 @@ def open_db(path: Path | None) -> sqlite3.Connection:
     try:
         tables = con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         if not tables.fetchall():
-            con.executescript(SCHEMA)
+            con.executescript(TABLES)
+            create_views(con)
             set_meta(con, "format", str(FORMAT))
             con.commit()
             return con
@@ -227,11 +243,10 @@ def open_copy(path: Path) -> sqlite3.Connection:
     return con
 
 
-def upgrade(con: sqlite3.Connection) -> None:
-    """Bring the tables of an older format up to date, in the open transaction. The
-    caller sets meta.format once the scan has done the rest."""
-    if not any(row[1] == "reader" for row in con.execute("PRAGMA table_info(track)")):
-        con.execute("ALTER TABLE track ADD COLUMN reader INTEGER NOT NULL DEFAULT 0")
+def create_views(con: sqlite3.Connection) -> None:
+    for name, select in VIEWS.items():
+        con.execute(f"DROP VIEW IF EXISTS {name}")
+        con.execute(f"CREATE VIEW {name} AS {select}")
 
 
 def open_readonly(path: Path) -> sqlite3.Connection:
@@ -291,7 +306,8 @@ def get_exclude(con: sqlite3.Connection) -> frozenset[Path] | None:
 
 
 def set_exclude(con: sqlite3.Connection, exclude: frozenset[Path]) -> None:
-    set_meta(con, "exclude", json.dumps([p.as_posix() for p in sorted(exclude)]))
+    folders = sorted(nfc(p.as_posix()) for p in exclude)
+    set_meta(con, "exclude", json.dumps(folders, ensure_ascii=False))
 
 
 class Names:
@@ -303,17 +319,17 @@ class Names:
         self.ids: dict[str, int] = {}
 
     def id_of(self, name: str) -> int:
-        key = name.casefold()
-        if key in self.ids:
-            return self.ids[key]
-        row = self.con.execute(
-            f"SELECT id FROM {self.table} WHERE name = ?", (name,)
-        ).fetchone()
-        if row is None:
-            cur = self.con.execute(f"INSERT INTO {self.table} (name) VALUES (?)", (name,))
-            self.ids[key] = int(cur.lastrowid or 0)
-        else:
-            self.ids[key] = int(row[0])
+        key = name_key(name)
+        if key not in self.ids:
+            row = self.con.execute(
+                f"SELECT id FROM {self.table} WHERE key = ?", (key,)
+            ).fetchone()
+            if row is None:
+                row = self.con.execute(
+                    f"INSERT INTO {self.table} (name, key) VALUES (?, ?) RETURNING id",
+                    (nfc(name), key),
+                ).fetchone()
+            self.ids[key] = row[0]
         return self.ids[key]
 
 

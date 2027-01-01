@@ -215,12 +215,10 @@ def test_album_that_loses_its_discs_is_updated(tmp_path: Path) -> None:
     ]
 
 
-def as_old_format(db: Path) -> None:
+def as_read_by_an_older_threnody(db: Path) -> None:
     con = sqlite3.connect(db)
-    con.execute("ALTER TABLE track DROP COLUMN reader")
-    con.execute("UPDATE meta SET value = '2' WHERE key = 'format'")
+    con.execute("UPDATE track SET title = 'cut', reader = 0")
     con.execute("UPDATE album SET scanned = '2000-01-01'")
-    con.execute("UPDATE track SET title = 'cut'")
     con.commit()
     con.close()
 
@@ -230,7 +228,7 @@ def test_tracks_of_an_older_threnody_are_read_once_more(tmp_path: Path) -> None:
     write(src / "A/One/01 First.flac")
     write(src / "B/Two/01 Second.flac")
     scan(src, db, read=fake_read)
-    as_old_format(db)
+    as_read_by_an_older_threnody(db)
     reads: list[str] = []
 
     def counting(path: Path) -> AudioFile:

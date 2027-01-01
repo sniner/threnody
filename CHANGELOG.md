@@ -4,7 +4,34 @@ Format: [Keep a Changelog](https://keepachangelog.com)
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **`threnody.Stream.bitrate`** is `None` if the file does not say it. It was 0 before
+
+### Added
+
+- **Use in Python**: `text_tags` gives access to all text tags of a file, under the same names for
+  every format. `nfc`, `name_key` and `on_disk` are for names and paths that come from different
+  systems
+- **Files with the suffix `.oga`** are recorded
+
+### Changed
+
+- **Inventory**: the next scan converts it and reads all files once more. An older threnody cannot
+  open the inventory after that
+- **Names and paths** are stored in the Unicode form NFC. A library can now be scanned from macOS and
+  Linux in turn without files being read again, and names with accents can be used in queries
+- **Tags that programs name freely**, such as `ORIGINALDATE` or `MUSICBRAINZ_ALBUMID`, are found in
+  every spelling and in every format. MP3 files without the usual tag for the year get it from `YEAR`
+
 ### Fixed
+
+- **Artists and genres** were recorded twice if the name had an accent and the folder and the tags, or
+  two scans, had it in different forms or in different case
+- **Opus files** had a sample rate of 0
+- **MP4 files** without a track or disc number had the number 0
+- **Bit rate**: if it is not known, it is left empty. Before, it was 0 and became the lowest bit rate of
+  the album
 
 - **`scan --only`** and `threnody.resolve_only`: with a folder such as `Album/CD 1`, when `Album` has
   audio files of its own, the scan ended with an error or recorded the files as part of `Album`. Such

@@ -85,7 +85,8 @@ class AlbumScan:
 
 
 def under(path: str, folders: Iterable[Path]) -> bool:
-    return any(Path(path).is_relative_to(f) for f in folders)
+    place = Path(path)
+    return any(place.is_relative_to(f) for f in folders)
 
 
 def assemble(

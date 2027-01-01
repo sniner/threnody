@@ -25,16 +25,19 @@ from .library import (
     parse_path,
     resolve_only,
 )
+from .names import name_key, nfc, on_disk
 from .tags import (
     AudioFile,
     Reader,
     Stream,
     TagError,
     Tags,
+    TextTags,
     open_audio,
     read_audio,
     stream_of,
     tags_of,
+    text_tags,
 )
 
 __all__ = [
@@ -47,17 +50,22 @@ __all__ = [
     "Stream",
     "TagError",
     "Tags",
+    "TextTags",
     "find_audio_folders",
     "group_albums",
     "is_audio",
     "is_skipped",
     "listed_folder",
+    "name_key",
+    "nfc",
+    "on_disk",
     "open_audio",
     "parse_path",
     "read_audio",
     "resolve_only",
     "stream_of",
     "tags_of",
+    "text_tags",
 ]
 
 __version__ = version("threnody")

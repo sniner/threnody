@@ -7,13 +7,12 @@ import logging
 import sqlite3
 import time
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from .changes import AlbumScan, FileScan, FolderScan, assemble, under
 from .db import (
-    FORMAT,
     DbError,
     RecordedTrack,
     get_exclude,
@@ -25,16 +24,18 @@ from .db import (
     recorded_tracks,
     set_exclude,
     set_meta,
-    upgrade,
 )
 from .library import (
     Discovery,
     LibraryError,
     find_audio_folders,
     listed_folder,
+    nfc_path,
     resolve_only,
 )
+from .names import nfc
 from .tags import Reader, TagError, read_audio
+from .upgrade import upgrade
 from .writer import Writer
 
 # A scan refuses to remove more albums than this share of the known albums (but
@@ -47,6 +48,11 @@ GONE_MIN = 3
 PRESENT = ("new", "changed", "renamed", "unchanged")
 
 log = logging.getLogger(__name__)
+
+# Folder -> name of each audio file in it -> where to find the file. Folders and names
+# are in NFC, as in the inventory. The last path is as the file system lists it, since a
+# file may not open under another Unicode form of its name.
+Files = dict[Path, dict[str, Path]]
 
 
 class Refusal(Exception):
@@ -83,10 +89,23 @@ class Context:
     progress: bool = False
 
 
+def in_nfc(folders: Mapping[Path, list[str]]) -> tuple[Files, list[Path]]:
+    """Return the files found under their names in NFC, and those left out because
+    another one has the same name in NFC."""
+    files: Files = {}
+    clashes = []
+    for folder, names in folders.items():
+        entries = files.setdefault(nfc_path(folder), {})
+        for name in names:
+            if entries.setdefault(nfc(name), folder / name) != folder / name:
+                clashes.append(folder / name)
+    return files, clashes
+
+
 def scan_folder(
     ctx: Context,
     rel: Path,
-    names: list[str],
+    files: dict[str, Path],
     recorded: dict[str, RecordedTrack],
     recorded_as: str,
 ) -> FolderScan:
@@ -94,22 +113,24 @@ def scan_folder(
     scan; recorded holds the tracks by their path, recorded_as is the folder this
     one was recorded as."""
     scan = FolderScan(rel, recorded_as)
-    for name in names:
+    for name, path in files.items():
         rec = recorded.get(f"{recorded_as}/{name}")
-        scan.files.append(scan_file(ctx, ctx.source / rel / name, rec))
+        scan.files.append(scan_file(ctx, name, ctx.source / path, rec))
     if all(f.status == "unread" for f in scan.files):
         scan.error = scan.files[0].error
     return scan
 
 
-def scan_file(ctx: Context, path: Path, recorded: RecordedTrack | None) -> FileScan:
+def scan_file(
+    ctx: Context, name: str, path: Path, recorded: RecordedTrack | None
+) -> FileScan:
     """Read an audio file if it is new or changed since the last scan."""
     try:
         st = path.stat()
     except OSError as e:
         reason = e.strerror or str(e)
-        return FileScan(path.name, 0, 0, "unread", recorded, error=reason)
-    entry = FileScan(path.name, st.st_size, st.st_mtime_ns, "unchanged", recorded)
+        return FileScan(name, 0, 0, "unread", recorded, error=reason)
+    entry = FileScan(name, st.st_size, st.st_mtime_ns, "unchanged", recorded)
     if recorded is None:
         entry.status = "new"
     elif (recorded.size, recorded.mtime_ns) != (entry.size, entry.mtime_ns):
@@ -131,7 +152,7 @@ def scan_file(ctx: Context, path: Path, recorded: RecordedTrack | None) -> FileS
 
 def scan_all(
     ctx: Context,
-    folders: dict[Path, list[str]],
+    folders: Files,
     recorded: dict[str, RecordedTrack],
     moves: dict[Path, str],
     jobs: int,
@@ -141,9 +162,9 @@ def scan_all(
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         futures = {
             pool.submit(
-                scan_folder, ctx, rel, names, recorded, moves.get(rel, rel.as_posix())
+                scan_folder, ctx, rel, files, recorded, moves.get(rel, rel.as_posix())
             ): rel
-            for rel, names in folders.items()
+            for rel, files in folders.items()
         }
         try:
             for future in concurrent.futures.as_completed(futures):
@@ -185,7 +206,7 @@ def report(album: AlbumScan) -> None:
 
 
 def find_moves(
-    folders: dict[Path, list[str]], recorded: list[RecordedTrack], unseen: list[Path]
+    folders: Files, recorded: list[RecordedTrack], unseen: list[Path]
 ) -> dict[Path, str]:
     """Pair folders not recorded yet with recorded folders that are gone and held
     the same file names: the folder was renamed, or an album folder above it.
@@ -215,7 +236,7 @@ def find_moves(
 
 
 def gone_albums(
-    folders: dict[Path, list[str]],
+    folders: Files,
     moves: dict[Path, str],
     recorded: list[RecordedTrack],
     albums: list[str],
@@ -291,11 +312,11 @@ def resolve_exclude(
                 raise Refusal(hint.format(f"{folder}: this is the whole library"))
             result.add(rel)
     if result:
-        log.info("skipping %s", folders(result))
+        log.info("skipping %s", joined(result))
     return frozenset(result)
 
 
-def folders(paths: Collection[Path]) -> str:
+def joined(paths: Collection[Path]) -> str:
     return ", ".join(p.as_posix() for p in sorted(paths))
 
 
@@ -348,9 +369,9 @@ def scan(
             # Taken before the files are read, so that a database that is locked or
             # read-only is noticed now and not after minutes.
             con.execute("BEGIN IMMEDIATE")
-            upgrade(con)
+            upgrade(con, ctx.today)
             result = scan_into(con, ctx, jobs, allow_missing, exclude, only, started)
-            record_scan(con, ctx, result, exclude if saved is None else None)
+            record_scan(con, result, source, exclude if saved is None else None)
             # The commit waits for programs that are reading the database.
             con.execute("PRAGMA busy_timeout = 60000")
             con.commit()
@@ -363,17 +384,14 @@ def scan(
 
 def record_scan(
     con: sqlite3.Connection,
-    ctx: Context,
     result: ScanResult,
+    source: Path,
     exclude: frozenset[Path] | None,
 ) -> None:
     """Write what the inventory records about the scan itself; exclude are the folders
     to save for later scans, None to keep those saved."""
-    if int(get_meta(con, "format") or FORMAT) < 2:
-        Writer(con, ctx.today).refresh_all()
     if not result.only or get_meta(con, "source") is None:
-        set_meta(con, "source", str(ctx.source))
-    set_meta(con, "format", str(FORMAT))
+        set_meta(con, "source", str(source))
     if exclude is not None:
         set_exclude(con, exclude)
     if not result.only:
@@ -389,20 +407,23 @@ def scan_into(
     only: frozenset[Path],
     started: datetime.datetime,
 ) -> ScanResult:
-    below = f", only below {folders(only)}" if only else ""
+    below = f", only below {joined(only)}" if only else ""
     log.info("step 1 of 2: looking for album folders in %s%s", ctx.source, below)
     discovery = find_audio_folders(ctx.source, exclude, only)
+    folders, clashes = in_nfc(discovery.folders)
+    unreadable = {nfc_path(p): reason for p, reason in discovery.unreadable.items()}
+    only = frozenset(map(nfc_path, only))
     recorded = [t for t in recorded_tracks(con) if in_scope(t.album, only)]
     albums = [a for a in sorted(recorded_albums(con)) if in_scope(a, only)]
-    unseen = [*discovery.unreadable, *exclude]
-    moves = find_moves(discovery.folders, recorded, unseen)
+    unseen = [*unreadable, *map(nfc_path, exclude)]
+    moves = find_moves(folders, recorded, unseen)
     if not allow_missing:
-        gone = gone_albums(discovery.folders, moves, recorded, albums, unseen)
-        check_gone(discovery.folders, albums, gone)
+        gone = gone_albums(folders, moves, recorded, albums, unseen)
+        check_gone(folders, albums, gone)
 
     log.info(
         "step 2 of 2: checking %s for new and changed files",
-        folders_count(len(discovery.folders)),
+        folders_count(len(folders)),
     )
     if not albums:
         what = "nothing below these folders is recorded yet" if only else "empty database"
@@ -413,8 +434,18 @@ def scan_into(
             "which takes a while"
         )
     by_path = {t.path: t for t in recorded}
-    scans = scan_all(ctx, discovery.folders, by_path, moves, jobs)
-    result = assemble(scans, discovery.unreadable, recorded, albums, unseen)
+    scans = scan_all(ctx, folders, by_path, moves, jobs)
+    result = assemble(scans, unreadable, recorded, albums, unseen)
+    result += [
+        AlbumScan(
+            p.as_posix(),
+            "error",
+            errors=[
+                "another file has this name in a different Unicode form, rename one of them"
+            ],
+        )
+        for p in clashes
+    ]
     writer = Writer(con, ctx.today)
     for album in result:
         report(album)
@@ -438,7 +469,7 @@ def ignored(found: Discovery) -> str:
             f"({suffixes})"
         )
     if found.links:
-        parts.append(f"links to folders ({folders(found.links)})")
+        parts.append(f"links to folders ({joined(found.links)})")
     return "; ".join(parts)
 
 
@@ -464,7 +495,7 @@ def tracks_count(n: int) -> str:
 
 def verdict(result: ScanResult) -> str:
     recorded = sum(a.status in PRESENT for a in result.albums)
-    below = f" below {folders(result.only)}" if result.only else ""
+    below = f" below {joined(result.only)}" if result.only else ""
     renamed = len(result.having("renamed"))
     text = (
         f"{albums_count(recorded)} with {tracks_count(result.tracks)} recorded{below}; "

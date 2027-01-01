@@ -122,7 +122,7 @@ files classical albums under the composer and compilations under `Various`
 loses nothing.
 
 Audio files are those with the suffix `.flac`, `.m4a`, `.mp3`, `.dsf`, `.dff`,
-`.ogg`, `.opus`, `.wav`, `.aif` or `.aiff`. The scan mentions how many files it saw
+`.ogg`, `.oga`, `.opus`, `.wav`, `.aif` or `.aiff`. The scan mentions how many files it saw
 of other music formats, such as `.wv` or `.ape`, and does not record them. The same
 goes for audio files directly in SOURCE, which belong to no album, and for links to
 folders, which it does not follow. Hidden files and folders, NAS housekeeping
@@ -145,10 +145,16 @@ not count as hidden.
 `opus`, `wav` and `aiff`. For a file that could not be read it is the suffix of the
 file, and `track.error` says what was wrong.
 
-Folder and file names are stored as the file system lists them. A share
-mounted on macOS lists `é` as `e` followed by a combining accent, so a name
-typed into a query with `=` or `LIKE` may not match it. `find` has no such
-problem.
+All text is stored in the Unicode form NFC, in which `é` is one character. This is
+how names are typed, so they can be used in a query with `=` or `LIKE`. Linux keeps
+file names as they were written, while macOS lists those on a network share as `e`
+followed by a combining accent. In the inventory both are the same, so a library can
+be scanned from either system. To open a file by its path in the inventory, use
+`threnody.on_disk` (see [Use in Python](#use-in-python)): on macOS the path itself
+does not always work.
+
+Artists and genres that differ only in case are recorded once, in the spelling that
+was read first.
 
 An album's title, date and MusicBrainz id are the values most of its tracks
 agree on; a folder whose files have no tags gets them from the folder name, the
@@ -226,6 +232,23 @@ for folder, names in find_audio_folders(library).folders.items():
             print(f"{folder / name}: {e}")
         else:
             print(audio.tags.title, audio.stream.format)
+```
+
+`find_audio_folders` returns names as the file system lists them, and all other text
+comes in NFC. Three functions help with names from different systems:
+
+- `nfc(text)` converts text to the form to store and compare
+- `name_key(text)` returns a key for comparing names regardless of case
+- `on_disk(root, path)` finds the file that a stored path stands for
+
+For tags that `read_audio` does not return, `text_tags` gives access to all text tags,
+under the same names for every format:
+
+```python
+from threnody import open_audio, text_tags
+
+tags = text_tags(open_audio(path).tags)
+print(tags.get("replaygain_track_gain"))
 ```
 
 The public interface is what `threnody.__all__` lists. Everything else may change

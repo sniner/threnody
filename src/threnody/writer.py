@@ -132,10 +132,10 @@ class Writer:
         rel = Path(folder)
         cur = self.con.execute(
             "INSERT INTO album (folder, folder_artist_id, title, scanned) "
-            "VALUES (?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?) RETURNING id",
             (folder, self.artists.id_of(rel.parts[0]), rel.name, self.today),
         )
-        return int(cur.lastrowid or 0)
+        return cur.fetchone()[0]
 
     def write_track(self, album_id: int, f: FileScan) -> None:
         row = track_row(album_id, f)
